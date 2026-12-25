@@ -1,0 +1,19 @@
+[package]
+name = "kestrel-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Arena DOM, CSS cascade, Taffy layout, and Boa JavaScript browser engine for Kestrel"
+
+[dependencies]
+kestrel-types.workspace = true
+html5ever.workspace = true
+markup5ever.workspace = true
+tendril.workspace = true
+cssparser.workspace = true
+taffy.workspace = true
+boa_engine.workspace = true
+url.workspace = true
+ahash.workspace = true
+tracing.workspace = true

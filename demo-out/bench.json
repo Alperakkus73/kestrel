@@ -1,0 +1,72 @@
+{
+  "build_profile": "release",
+  "arena_dom": {
+    "dom_node_struct_bytes": 64,
+    "node_count": 10008,
+    "parse_ms": 12.549104,
+    "estimated_memory_bytes": 1537871,
+    "estimated_memory_mb": 1.466628074645996,
+    "bytes_per_node": 153.66416866506793,
+    "reduction_vs_chrome_400b_x": 2.6030791919478293,
+    "reduction_vs_chrome_800b_x": 5.206158383895659
+  },
+  "adblock": {
+    "total_lookups": 100000,
+    "blocked_count": 50000,
+    "allowed_count": 50000,
+    "elapsed_ms": 39.714512,
+    "ns_per_lookup": 397.14512,
+    "lookups_per_sec": 2517971.264509054
+  },
+  "mobile_render": {
+    "viewport_logical": "390x844 @2.0x",
+    "viewport_physical": "780x1688",
+    "dom_nodes": 1728,
+    "total_display_commands": 1217,
+    "drawn_commands": 46,
+    "culled_commands": 931,
+    "cold_parse_ms": 2.200455,
+    "cold_style_ms": 3.0379169999999998,
+    "cold_layout_ms": 70.417433,
+    "cold_display_list_ms": 10.062717000000001,
+    "cold_raster_ms": 14.131219,
+    "cold_total_ms": 99.84974100000001,
+    "warm_raster_avg_ms": 5.791469583333332,
+    "warm_raster_best_ms": 4.924003,
+    "warm_fps_headroom": 172.66774617582314,
+    "engine_plus_renderer_est_mb": 8.548932075500488
+  },
+  "browser_rss": {
+    "vm_rss_mb": 66.7734375,
+    "vm_hwm_mb": 66.7734375,
+    "chrome_baseline_low_mb": 180.0,
+    "chrome_baseline_typical_mb": 300.0,
+    "reduction_vs_chrome_low_x": 2.6956826956826956,
+    "reduction_vs_chrome_typical_x": 4.492804492804493
+  },
+  "search_engine": {
+    "shard_count": 4,
+    "input_docs": 10000,
+    "indexed_docs": 9830,
+    "deduplicated_docs": 170,
+    "unique_domains": 200,
+    "ingest_and_commit_ms": 2049.263071,
+    "ingest_docs_per_sec": 4879.802960153963,
+    "index_disk_bytes": 22068784,
+    "index_disk_mb": 21.046432495117188,
+    "bytes_per_indexed_doc": 2245.0441505595118,
+    "simhash_docs_per_sec": 29247.878861930873,
+    "simhash_ns_per_doc": 34190.5136,
+    "pagerank_iterations": 49,
+    "pagerank_ms": 41.387634999999996,
+    "query_count": 200,
+    "query_p50_ms": 1.653077,
+    "query_p95_ms": 2.221855,
+    "query_p99_ms": 2.6807369999999997,
+    "query_qps": 610.9980087605444
+  },
+  "final_process_memory": {
+    "vm_rss_kb": 200588,
+    "vm_hwm_kb": 214220
+  }
+}

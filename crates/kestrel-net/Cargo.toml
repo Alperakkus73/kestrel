@@ -1,0 +1,28 @@
+[package]
+name = "kestrel-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ultra-low-overhead HTTP/2 networking, caching, security policies, and zero-alloc ad/tracker shield for Kestrel"
+
+[dependencies]
+kestrel-types.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+url.workspace = true
+http.workspace = true
+bytes.workspace = true
+lru.workspace = true
+ahash.workspace = true
+parking_lot.workspace = true
+redb.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+xxhash-rust.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

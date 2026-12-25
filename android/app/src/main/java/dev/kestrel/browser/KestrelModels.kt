@@ -1,0 +1,230 @@
+package dev.kestrel.browser
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Per-page telemetry mirroring Rust `kestrel_types::PageMetrics`.
+ */
+data class PageMetrics(
+    val fetchMs: Double = 0.0,
+    val parseMs: Double = 0.0,
+    val styleMs: Double = 0.0,
+    val layoutMs: Double = 0.0,
+    val paintMs: Double = 0.0,
+    val jsMs: Double = 0.0,
+    val blockedRequests: Int = 0,
+    val domNodes: Int = 0,
+    val estimatedMemoryBytes: Long = 0L,
+) {
+    val memoryMb: Double
+        get() = estimatedMemoryBytes.toDouble() / (1024.0 * 1024.0)
+
+    val totalPipelineMs: Double
+        get() = fetchMs + parseMs + styleMs + layoutMs + paintMs + jsMs
+
+    companion object {
+        fun fromJson(obj: JSONObject?): PageMetrics {
+            if (obj == null) return PageMetrics()
+            return PageMetrics(
+                fetchMs = obj.optDouble("fetch_ms", obj.optDouble("fetchMs", 0.0)),
+                parseMs = obj.optDouble("parse_ms", obj.optDouble("parseMs", 0.0)),
+                styleMs = obj.optDouble("style_ms", obj.optDouble("styleMs", 0.0)),
+                layoutMs = obj.optDouble("layout_ms", obj.optDouble("layoutMs", 0.0)),
+                paintMs = obj.optDouble("paint_ms", obj.optDouble("paintMs", 0.0)),
+                jsMs = obj.optDouble("js_ms", obj.optDouble("jsMs", 0.0)),
+                blockedRequests = obj.optInt("blocked_requests", obj.optInt("blockedRequests", 0)),
+                domNodes = obj.optInt("dom_nodes", obj.optInt("domNodes", 0)),
+                estimatedMemoryBytes = obj.optLong(
+                    "estimated_memory_bytes",
+                    obj.optLong("estimatedMemoryBytes", 0L),
+                ),
+            )
+        }
+    }
+}
+
+/**
+ * Structured result parsed from JSON returned by `nativeNavigate` and `nativeReload`
+ * (mirrors `kestrel_types::NavigationResult`), as well as `nativeTap` (`kestrel_types::TapResult`).
+ */
+data class NavigationResult(
+    val ok: Boolean = true,
+    val url: String = "",
+    val title: String = "",
+    val statusCode: Int = 200,
+    val action: String = "navigated",
+    val hitLink: String? = null,
+    val navigated: Boolean = true,
+    val canGoBack: Boolean? = null,
+    val canGoForward: Boolean? = null,
+    val width: Int = 0,
+    val height: Int = 0,
+    val metrics: PageMetrics = PageMetrics(),
+    val error: String? = null,
+) {
+    companion object {
+        fun parse(json: String): NavigationResult {
+            if (json.isBlank()) {
+                return NavigationResult(ok = false, navigated = false, error = "Empty engine response")
+            }
+            return try {
+                val root = JSONObject(json)
+                // Support both `kestrel_types::TapResult` (`hit_link`, `navigated`, `navigation`)
+                // and `kestrel_types::NavigationResult` (`final_url`, `title`, `status_code`, `metrics`, `error`).
+                val nestedNav = root.optJSONObject("navigation")
+                val target = nestedNav ?: root
+                val metricsObj = target.optJSONObject("metrics") ?: root.optJSONObject("metrics") ?: target
+
+                val resolvedUrl = target.optString("final_url")
+                    .ifEmpty { target.optString("url", "") }
+                val hitLink = if (root.has("hit_link") && !root.isNull("hit_link")) {
+                    root.optString("hit_link").takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+                val didNavigate = if (root.has("navigated")) {
+                    root.optBoolean("navigated", false)
+                } else {
+                    true
+                }
+                val errVal = target.optString("error", "")
+                    .ifEmpty { root.optString("error", "") }
+                    .takeIf { it.isNotBlank() && it != "null" }
+
+                val action = when {
+                    root.has("action") -> root.optString("action", "navigated")
+                    root.has("navigated") && !didNavigate && hitLink == null -> "none"
+                    hitLink != null -> "link"
+                    errVal != null -> "error"
+                    else -> "navigated"
+                }
+
+                val canBack = when {
+                    target.has("can_go_back") -> target.optBoolean("can_go_back")
+                    root.has("can_go_back") -> root.optBoolean("can_go_back")
+                    else -> null
+                }
+                val canFwd = when {
+                    target.has("can_go_forward") -> target.optBoolean("can_go_forward")
+                    root.has("can_go_forward") -> root.optBoolean("can_go_forward")
+                    else -> null
+                }
+
+                NavigationResult(
+                    ok = target.optBoolean("ok", errVal == null),
+                    url = resolvedUrl,
+                    title = target.optString("title", ""),
+                    statusCode = target.optInt("status_code", 200),
+                    action = action,
+                    hitLink = hitLink,
+                    navigated = didNavigate,
+                    canGoBack = canBack,
+                    canGoForward = canFwd,
+                    width = target.optInt("width", root.optInt("width", 0)),
+                    height = target.optInt("height", root.optInt("height", 0)),
+                    metrics = PageMetrics.fromJson(metricsObj),
+                    error = errVal,
+                )
+            } catch (e: Exception) {
+                NavigationResult(
+                    ok = false,
+                    navigated = false,
+                    action = "error",
+                    error = "Invalid engine JSON: ${e.message}",
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Telemetry & state snapshot parsed from `nativeGetMetricsJson`.
+ * Accepts both bare `kestrel_types::PageMetrics` JSON and enriched envelope JSON.
+ */
+data class EngineMetricsSnapshot(
+    val title: String = "",
+    val url: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val scrollX: Float = 0f,
+    val scrollY: Float = 0f,
+    val canGoBack: Boolean? = null,
+    val canGoForward: Boolean? = null,
+    val adBlockEnabled: Boolean? = null,
+    val activeTabId: Int? = null,
+    val tabCount: Int? = null,
+    val metrics: PageMetrics = PageMetrics(),
+) {
+    companion object {
+        fun parse(json: String): EngineMetricsSnapshot {
+            if (json.isBlank()) return EngineMetricsSnapshot()
+            return try {
+                val obj = JSONObject(json)
+                val metricsObj = obj.optJSONObject("metrics") ?: obj
+                val resolvedUrl = obj.optString("final_url").ifEmpty { obj.optString("url", "") }
+                EngineMetricsSnapshot(
+                    title = obj.optString("title", ""),
+                    url = resolvedUrl,
+                    width = obj.optInt("width", 0),
+                    height = obj.optInt("height", 0),
+                    scrollX = obj.optDouble("scroll_x", 0.0).toFloat(),
+                    scrollY = obj.optDouble("scroll_y", 0.0).toFloat(),
+                    canGoBack = if (obj.has("can_go_back")) obj.optBoolean("can_go_back") else null,
+                    canGoForward = if (obj.has("can_go_forward")) obj.optBoolean("can_go_forward") else null,
+                    adBlockEnabled = if (obj.has("ad_block_enabled")) obj.optBoolean("ad_block_enabled") else null,
+                    activeTabId = if (obj.has("active_tab_id")) obj.optInt("active_tab_id") else null,
+                    tabCount = if (obj.has("tab_count")) obj.optInt("tab_count") else null,
+                    metrics = PageMetrics.fromJson(metricsObj),
+                )
+            } catch (_: Exception) {
+                EngineMetricsSnapshot()
+            }
+        }
+    }
+}
+
+/**
+ * Tab descriptor item mirroring Rust `kestrel_types::TabSummary` (`nativeListTabsJson`).
+ */
+data class TabInfo(
+    val id: Int,
+    val title: String,
+    val url: String,
+    val isActive: Boolean,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val blockedRequests: Int = 0,
+) {
+    companion object {
+        fun parseList(json: String): List<TabInfo> {
+            if (json.isBlank()) return emptyList()
+            return try {
+                val trimmed = json.trim()
+                val arr = if (trimmed.startsWith("[")) {
+                    JSONArray(trimmed)
+                } else {
+                    JSONObject(trimmed).optJSONArray("tabs") ?: JSONArray()
+                }
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        add(
+                            TabInfo(
+                                id = obj.optInt("id", i),
+                                title = obj.optString("title").ifBlank { "Kestrel Start" },
+                                url = obj.optString("url", "kestrel://start"),
+                                isActive = obj.optBoolean("active", obj.optBoolean("is_active", false)),
+                                canGoBack = obj.optBoolean("can_go_back", false),
+                                canGoForward = obj.optBoolean("can_go_forward", false),
+                                blockedRequests = obj.optInt("blocked_requests", 0),
+                            ),
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+}

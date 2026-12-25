@@ -1,0 +1,1861 @@
+//! Sandboxed pure-Rust JavaScript execution (`JsRuntime` & `JsPageHandle`) powered by `boa_engine 0.20`.
+//!
+//! Features:
+//! - Strict `RuntimeLimits` budget guard (`loop_iteration_limit`, `recursion_limit`, `stack_size_limit`)
+//!   so hostile infinite loops abort cleanly without freezing the mobile UI.
+//! - Zero-`unsafe` Web DOM bindings (`console`, `document`, `Element`, `style` Proxy, `classList`,
+//!   `addEventListener("click", ...)`, `window`, `navigator`, `location`, `localStorage`).
+//! - `JsRuntime` for direct single-threaded execution AND `JsPageHandle` (`Send + Sync`, backed by
+//!   one lazy process-wide JS thread) so `EnginePage` can live inside `Mutex<Tab>` across threads
+//!   while preserving live stateful JS closures for interactive click events!
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, OnceLock};
+use std::time::Instant;
+
+use ahash::AHashMap;
+use boa_engine::gc::GcRefCell;
+use boa_engine::object::builtins::JsArray;
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
+use boa_engine::property::Attribute;
+use boa_engine::{
+    js_string, Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue,
+    NativeFunction, Source,
+};
+use kestrel_types::{KestrelError, KestrelResult, Viewport};
+use url::Url;
+
+use crate::css::parse_inline_declarations;
+use crate::dom::{ArenaDom, NodeId};
+
+/// Default mobile-first User-Agent string exposed via `navigator.userAgent`.
+pub const DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Kestrel/0.1 Mobile Safari/537.36";
+
+/// Sentinel key representing `window` in the event-listener registry.
+const WINDOW_EVENT_KEY: u32 = u32::MAX;
+
+/// Runtime sandbox limits and environment configuration for JavaScript execution.
+#[derive(Debug, Clone)]
+pub struct JsConfig {
+    /// Maximum iterations permitted in any loop before Boa aborts execution.
+    pub loop_iteration_limit: u64,
+    /// Maximum call-frame recursion depth.
+    pub recursion_limit: usize,
+    /// Maximum VM value stack size.
+    pub stack_size_limit: usize,
+    /// Value exposed on `navigator.userAgent`.
+    pub user_agent: String,
+}
+
+impl Default for JsConfig {
+    fn default() -> Self {
+        Self {
+            loop_iteration_limit: 50_000,
+            recursion_limit: 128,
+            stack_size_limit: 4096,
+            user_agent: DEFAULT_USER_AGENT.to_owned(),
+        }
+    }
+}
+
+/// Severity level of captured `console.*` messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleLevel {
+    Log,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Captured JavaScript console output entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleMessage {
+    pub level: ConsoleLevel,
+    pub text: String,
+}
+
+/// Summary returned after evaluating one or more scripts or dispatching a DOM event.
+#[derive(Debug, Clone, Default)]
+pub struct JsExecReport {
+    pub console_logs: Vec<ConsoleMessage>,
+    pub errors: Vec<String>,
+    pub dom_mutated: bool,
+    pub handled: bool,
+    pub default_prevented: bool,
+    pub last_value: String,
+    pub elapsed_ms: f64,
+    pub local_storage: AHashMap<String, String>,
+}
+
+/// Shared Rust-side bridge accessed by Boa native functions via a unique context ID.
+struct DomBridge {
+    dom: Option<ArenaDom>,
+    dom_mutated: bool,
+    console_logs: Vec<ConsoleMessage>,
+    local_storage: AHashMap<String, String>,
+    viewport: Viewport,
+    default_prevented: bool,
+    propagation_stopped: bool,
+}
+
+type ListenerMap = GcRefCell<HashMap<(u32, String), Vec<JsObject>>>;
+
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static ACTIVE_BRIDGES: RefCell<HashMap<u64, Rc<RefCell<DomBridge>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn with_bridge<R>(
+    context: &Context,
+    f: impl FnOnce(&mut DomBridge) -> JsResult<R>,
+) -> JsResult<R> {
+    let ctx_id = *context
+        .get_data::<u64>()
+        .ok_or_else(|| JsNativeError::error().with_message("Kestrel DOM context missing"))?;
+    let bridge_rc = ACTIVE_BRIDGES.with(|map| map.borrow().get(&ctx_id).cloned());
+    let Some(bridge_rc) = bridge_rc else {
+        return Err(JsNativeError::error()
+            .with_message("Kestrel DOM bridge detached")
+            .into());
+    };
+    let mut bridge = bridge_rc.borrow_mut();
+    f(&mut bridge)
+}
+
+fn with_dom<R>(context: &Context, f: impl FnOnce(&ArenaDom) -> R) -> JsResult<R> {
+    with_bridge(context, |bridge| {
+        let dom = bridge
+            .dom
+            .as_ref()
+            .ok_or_else(|| JsNativeError::error().with_message("DOM not currently attached"))?;
+        Ok(f(dom))
+    })
+}
+
+fn with_dom_mut<R>(
+    context: &Context,
+    mark_mutated: bool,
+    f: impl FnOnce(&mut ArenaDom) -> R,
+) -> JsResult<R> {
+    with_bridge(context, |bridge| {
+        let dom = bridge
+            .dom
+            .as_mut()
+            .ok_or_else(|| JsNativeError::error().with_message("DOM not currently attached"))?;
+        let res = f(dom);
+        if mark_mutated {
+            bridge.dom_mutated = true;
+        }
+        Ok(res)
+    })
+}
+
+/// Direct synchronous per-page JavaScript runtime built on `boa_engine 0.20`.
+///
+/// Note: `boa_engine::Context` is `!Send` (thread-local GC). For `Send + Sync` storage inside
+/// [`crate::EnginePage`], see [`JsPageHandle`].
+pub struct JsRuntime {
+    context_id: u64,
+    context: Context,
+    bridge: Rc<RefCell<DomBridge>>,
+}
+
+impl Drop for JsRuntime {
+    fn drop(&mut self) {
+        ACTIVE_BRIDGES.with(|map| {
+            map.borrow_mut().remove(&self.context_id);
+        });
+    }
+}
+
+impl JsRuntime {
+    /// Creates a new sandboxed JS runtime configured with `config`, `viewport`, and `url`.
+    pub fn new(url: &str, viewport: Viewport, config: JsConfig) -> Self {
+        let mut context = Context::default();
+        {
+            let limits = context.runtime_limits_mut();
+            limits.set_loop_iteration_limit(config.loop_iteration_limit);
+            limits.set_recursion_limit(config.recursion_limit);
+            limits.set_stack_size_limit(config.stack_size_limit);
+        }
+
+        let context_id = NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let bridge = Rc::new(RefCell::new(DomBridge {
+            dom: None,
+            dom_mutated: false,
+            console_logs: Vec::new(),
+            local_storage: AHashMap::new(),
+            viewport,
+            default_prevented: false,
+            propagation_stopped: false,
+        }));
+
+        ACTIVE_BRIDGES.with(|map| {
+            map.borrow_mut().insert(context_id, Rc::clone(&bridge));
+        });
+
+        context.insert_data(context_id);
+        let listeners: ListenerMap = GcRefCell::new(HashMap::new());
+        context.insert_data(listeners);
+
+        install_web_globals(&mut context, url, viewport, &config.user_agent);
+
+        Self {
+            context_id,
+            context,
+            bridge,
+        }
+    }
+
+    /// Updates exposed `window.innerWidth` / `window.innerHeight` / `devicePixelRatio`.
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.bridge.borrow_mut().viewport = viewport;
+        let _ = self.context.global_object().set(
+            js_string!("innerWidth"),
+            JsValue::from(viewport.width),
+            false,
+            &mut self.context,
+        );
+        let _ = self.context.global_object().set(
+            js_string!("innerHeight"),
+            JsValue::from(viewport.height),
+            false,
+            &mut self.context,
+        );
+        let _ = self.context.global_object().set(
+            js_string!("devicePixelRatio"),
+            JsValue::from(viewport.dpr as f64),
+            false,
+            &mut self.context,
+        );
+    }
+
+    /// Executes a sequence of JS scripts against `dom`, mutating `dom` in place.
+    pub fn eval_scripts(&mut self, dom: &mut ArenaDom, scripts: &[&str]) -> JsExecReport {
+        let start = Instant::now();
+        let taken = std::mem::take(dom);
+        {
+            let mut b = self.bridge.borrow_mut();
+            b.dom = Some(taken);
+            b.dom_mutated = false;
+            b.console_logs.clear();
+        }
+
+        let mut errors = Vec::new();
+        let mut last_value = String::new();
+
+        for code in scripts {
+            if code.trim().is_empty() {
+                continue;
+            }
+            match self.context.eval(Source::from_bytes(*code)) {
+                Ok(val) => {
+                    last_value = js_value_to_string(&val, &mut self.context);
+                }
+                Err(err) => {
+                    errors.push(err.to_string());
+                }
+            }
+        }
+
+        // Fire any registered `DOMContentLoaded` listeners on `document` or `window`.
+        let _ = dispatch_lifecycle_event(&mut self.context, "DOMContentLoaded");
+        let _ = dispatch_lifecycle_event(&mut self.context, "load");
+
+        let mut b = self.bridge.borrow_mut();
+        if let Some(updated_dom) = b.dom.take() {
+            *dom = updated_dom;
+        }
+        JsExecReport {
+            console_logs: std::mem::take(&mut b.console_logs),
+            errors,
+            dom_mutated: b.dom_mutated,
+            handled: false,
+            default_prevented: false,
+            last_value,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            local_storage: b.local_storage.clone(),
+        }
+    }
+
+    /// Evaluates a single script snippet against `dom`.
+    pub fn eval(&mut self, dom: &mut ArenaDom, script: &str) -> KestrelResult<JsExecReport> {
+        let report = self.eval_scripts(dom, &[script]);
+        if let Some(first_err) = report.errors.first() {
+            Err(KestrelError::JsExecution(first_err.clone()))
+        } else {
+            Ok(report)
+        }
+    }
+
+    /// Dispatches a `"click"` event on `target` (bubbling up ancestors, running both
+    /// `addEventListener("click", ...)` and inline `onclick="..."` handlers).
+    pub fn dispatch_click(&mut self, dom: &mut ArenaDom, target: NodeId) -> JsExecReport {
+        let start = Instant::now();
+        let taken = std::mem::take(dom);
+        {
+            let mut b = self.bridge.borrow_mut();
+            b.dom = Some(taken);
+            b.dom_mutated = false;
+            b.console_logs.clear();
+            b.default_prevented = false;
+            b.propagation_stopped = false;
+        }
+
+        let (handled, errors) = dispatch_click_inner(&mut self.context, target);
+
+        let mut b = self.bridge.borrow_mut();
+        if let Some(updated_dom) = b.dom.take() {
+            *dom = updated_dom;
+        }
+        JsExecReport {
+            console_logs: std::mem::take(&mut b.console_logs),
+            errors,
+            dom_mutated: b.dom_mutated,
+            handled,
+            default_prevented: b.default_prevented,
+            last_value: String::new(),
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            local_storage: b.local_storage.clone(),
+        }
+    }
+}
+
+fn dispatch_lifecycle_event(context: &mut Context, event_name: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let listeners = get_listeners(context, 0, event_name)
+        .into_iter()
+        .chain(get_listeners(context, WINDOW_EVENT_KEY, event_name))
+        .collect::<Vec<_>>();
+    if listeners.is_empty() {
+        return errors;
+    }
+    let event_obj = make_event_object(event_name, None, None, context);
+    let this_val = JsValue::from(context.global_object());
+    for cb in listeners {
+        if let Err(err) = cb.call(&this_val, &[JsValue::from(event_obj.clone())], context) {
+            errors.push(err.to_string());
+        }
+    }
+    errors
+}
+
+fn dispatch_click_inner(context: &mut Context, target: NodeId) -> (bool, Vec<String>) {
+    let mut chain = Vec::new();
+    let _ = with_dom(context, |dom| {
+        let mut cur = Some(target);
+        while let Some(id) = cur {
+            chain.push(id);
+            cur = dom.parent(id);
+        }
+    });
+
+    let target_obj = make_element_object(target, context);
+    let mut handled = false;
+    let mut errors = Vec::new();
+
+    for node_id in chain {
+        let stopped = with_bridge(context, |b| Ok(b.propagation_stopped)).unwrap_or(false);
+        if stopped {
+            break;
+        }
+
+        let current_obj = make_element_object(node_id, context);
+        let event_obj = make_event_object(
+            "click",
+            Some(target_obj.clone()),
+            Some(current_obj.clone()),
+            context,
+        );
+
+        // 1. Registered `addEventListener("click", fn)` handlers.
+        let callbacks = get_listeners(context, node_id.0, "click");
+        for cb in callbacks {
+            handled = true;
+            if let Err(err) = cb.call(
+                &JsValue::from(current_obj.clone()),
+                &[JsValue::from(event_obj.clone())],
+                context,
+            ) {
+                errors.push(err.to_string());
+            }
+        }
+
+        // 2. Inline `onclick="..."` HTML attribute handler.
+        let inline_code = with_dom(context, |dom| {
+            dom.get_attribute(node_id, "onclick").map(ToOwned::to_owned)
+        })
+        .ok()
+        .flatten();
+        if let Some(code) = inline_code {
+            if !code.trim().is_empty() {
+                handled = true;
+                let wrapped = format!("(function(event){{ {} }})", code);
+                match context.eval(Source::from_bytes(&wrapped)) {
+                    Ok(val) => {
+                        if let Some(func) = val.as_object() {
+                            if let Err(err) = func.call(
+                                &JsValue::from(current_obj.clone()),
+                                &[JsValue::from(event_obj.clone())],
+                                context,
+                            ) {
+                                errors.push(err.to_string());
+                            }
+                        }
+                    }
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
+        }
+    }
+
+    (handled, errors)
+}
+
+fn get_listeners(context: &Context, key: u32, event_type: &str) -> Vec<JsObject> {
+    let Some(map) = context.get_data::<ListenerMap>() else {
+        return Vec::new();
+    };
+    map.borrow()
+        .get(&(key, event_type.to_ascii_lowercase()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn add_listener(context: &Context, key: u32, event_type: &str, callback: JsObject) {
+    if let Some(map) = context.get_data::<ListenerMap>() {
+        map.borrow_mut()
+            .entry((key, event_type.to_ascii_lowercase()))
+            .or_default()
+            .push(callback);
+    }
+}
+
+// ============================================================================
+// Web Global & DOM Bindings Installation
+// ============================================================================
+
+fn install_web_globals(context: &mut Context, url: &str, viewport: Viewport, user_agent: &str) {
+    // 1. Native helpers for the JS `el.style` Proxy wrapper.
+    let style_get_fn = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_style_get),
+    )
+    .name(js_string!("__kestrelStyleGet"))
+    .length(2)
+    .build();
+    let style_set_fn = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_style_set),
+    )
+    .name(js_string!("__kestrelStyleSet"))
+    .length(3)
+    .build();
+    let _ = context.register_global_property(
+        js_string!("__kestrelStyleGet"),
+        style_get_fn,
+        Attribute::WRITABLE | Attribute::CONFIGURABLE,
+    );
+    let _ = context.register_global_property(
+        js_string!("__kestrelStyleSet"),
+        style_set_fn,
+        Attribute::WRITABLE | Attribute::CONFIGURABLE,
+    );
+
+    // Bootstrap tiny Proxy factory for live CSSStyleDeclaration (`el.style.backgroundColor = ...`).
+    let _ = context.eval(Source::from_bytes(
+        r#"
+        function __kestrelMakeStyleProxy(nid) {
+            function toKebab(prop) {
+                if (typeof prop !== 'string') return '';
+                if (prop.startsWith('--')) return prop;
+                return prop.replace(/[A-Z]/g, function(m) { return '-' + m.toLowerCase(); });
+            }
+            return new Proxy({}, {
+                get: function(_t, prop) {
+                    if (prop === 'setProperty') {
+                        return function(k, v) { __kestrelStyleSet(nid, String(k), String(v)); };
+                    }
+                    if (prop === 'getPropertyValue') {
+                        return function(k) { return __kestrelStyleGet(nid, String(k)); };
+                    }
+                    if (prop === 'removeProperty') {
+                        return function(k) { __kestrelStyleSet(nid, String(k), ''); };
+                    }
+                    if (prop === 'cssText') {
+                        return __kestrelStyleGet(nid, '__cssText');
+                    }
+                    if (typeof prop === 'string') {
+                        return __kestrelStyleGet(nid, toKebab(prop));
+                    }
+                    return undefined;
+                },
+                set: function(_t, prop, value) {
+                    if (prop === 'cssText') {
+                        __kestrelStyleSet(nid, '__cssText', String(value));
+                        return true;
+                    }
+                    if (typeof prop === 'string') {
+                        __kestrelStyleSet(nid, toKebab(prop), String(value));
+                    }
+                    return true;
+                }
+            });
+        }
+        "#,
+    ));
+
+    // 2. `console`
+    let console = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_fn_ptr(native_console_log),
+            js_string!("log"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_console_info),
+            js_string!("info"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_console_warn),
+            js_string!("warn"),
+            0,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_console_error),
+            js_string!("error"),
+            0,
+        )
+        .build();
+    let _ = context.register_global_property(js_string!("console"), console, Attribute::all());
+
+    // 3. `document`
+    let title_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_doc_get_title),
+    )
+    .name(js_string!("get title"))
+    .build();
+    let title_set = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_doc_set_title),
+    )
+    .name(js_string!("set title"))
+    .length(1)
+    .build();
+    let body_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_doc_get_body),
+    )
+    .name(js_string!("get body"))
+    .build();
+    let doc_elem_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_doc_get_document_element),
+    )
+    .name(js_string!("get documentElement"))
+    .build();
+
+    let document = ObjectInitializer::new(context)
+        .accessor(
+            js_string!("title"),
+            Some(title_get),
+            Some(title_set),
+            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+        )
+        .accessor(
+            js_string!("body"),
+            Some(body_get),
+            None,
+            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+        )
+        .accessor(
+            js_string!("documentElement"),
+            Some(doc_elem_get),
+            None,
+            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_doc_get_element_by_id),
+            js_string!("getElementById"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_doc_query_selector),
+            js_string!("querySelector"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_doc_query_selector_all),
+            js_string!("querySelectorAll"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_doc_create_element),
+            js_string!("createElement"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_doc_create_text_node),
+            js_string!("createTextNode"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_doc_add_event_listener),
+            js_string!("addEventListener"),
+            2,
+        )
+        .build();
+    let _ = context.register_global_property(js_string!("document"), document, Attribute::all());
+
+    // 4. `navigator`
+    let navigator = ObjectInitializer::new(context)
+        .property(
+            js_string!("userAgent"),
+            js_string!(user_agent),
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .property(
+            js_string!("language"),
+            js_string!("en-US"),
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .property(
+            js_string!("platform"),
+            js_string!("Linux armv8l"),
+            Attribute::READONLY | Attribute::ENUMERABLE,
+        )
+        .build();
+    let _ = context.register_global_property(js_string!("navigator"), navigator, Attribute::all());
+
+    // 5. `location`
+    let parsed_url = Url::parse(url).ok();
+    let protocol = parsed_url
+        .as_ref()
+        .map(|u| format!("{}:", u.scheme()))
+        .unwrap_or_else(|| "https:".to_owned());
+    let hostname = parsed_url
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .unwrap_or("")
+        .to_owned();
+    let pathname = parsed_url
+        .as_ref()
+        .map(|u| u.path().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    let search = parsed_url
+        .as_ref()
+        .and_then(|u| u.query())
+        .map(|q| format!("?{}", q))
+        .unwrap_or_default();
+    let hash = parsed_url
+        .as_ref()
+        .and_then(|u| u.fragment())
+        .map(|f| format!("#{}", f))
+        .unwrap_or_default();
+
+    let location = ObjectInitializer::new(context)
+        .property(js_string!("href"), js_string!(url), Attribute::all())
+        .property(js_string!("protocol"), js_string!(protocol), Attribute::all())
+        .property(js_string!("hostname"), js_string!(hostname.clone()), Attribute::all())
+        .property(js_string!("host"), js_string!(hostname), Attribute::all())
+        .property(js_string!("pathname"), js_string!(pathname), Attribute::all())
+        .property(js_string!("search"), js_string!(search), Attribute::all())
+        .property(js_string!("hash"), js_string!(hash), Attribute::all())
+        .build();
+    let _ = context.register_global_property(js_string!("location"), location, Attribute::all());
+
+    // 6. `localStorage`
+    let storage_len_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_storage_length),
+    )
+    .name(js_string!("get length"))
+    .build();
+    let local_storage = ObjectInitializer::new(context)
+        .accessor(
+            js_string!("length"),
+            Some(storage_len_get),
+            None,
+            Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_storage_get_item),
+            js_string!("getItem"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_storage_set_item),
+            js_string!("setItem"),
+            2,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_storage_remove_item),
+            js_string!("removeItem"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_storage_clear),
+            js_string!("clear"),
+            0,
+        )
+        .build();
+    let _ = context.register_global_property(
+        js_string!("localStorage"),
+        local_storage,
+        Attribute::all(),
+    );
+
+    // 7. `window` globals (`innerWidth`, `innerHeight`, `devicePixelRatio`, `window`, timers)
+    let _ = context.register_global_property(
+        js_string!("innerWidth"),
+        JsValue::from(viewport.width),
+        Attribute::all(),
+    );
+    let _ = context.register_global_property(
+        js_string!("innerHeight"),
+        JsValue::from(viewport.height),
+        Attribute::all(),
+    );
+    let _ = context.register_global_property(
+        js_string!("devicePixelRatio"),
+        JsValue::from(viewport.dpr as f64),
+        Attribute::all(),
+    );
+    let win_add_listener = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_window_add_event_listener),
+    )
+    .name(js_string!("addEventListener"))
+    .length(2)
+    .build();
+    let _ = context.register_global_property(
+        js_string!("addEventListener"),
+        win_add_listener,
+        Attribute::all(),
+    );
+    let set_timeout = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::from(1))),
+    )
+    .name(js_string!("setTimeout"))
+    .length(2)
+    .build();
+    let clear_timeout = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
+    )
+    .name(js_string!("clearTimeout"))
+    .length(1)
+    .build();
+    let _ = context.register_global_property(js_string!("setTimeout"), set_timeout, Attribute::all());
+    let _ = context.register_global_property(
+        js_string!("clearTimeout"),
+        clear_timeout,
+        Attribute::all(),
+    );
+
+    let global_obj = context.global_object();
+    let _ = context.register_global_property(js_string!("window"), global_obj.clone(), Attribute::all());
+    let _ = context.register_global_property(js_string!("self"), global_obj, Attribute::all());
+}
+
+fn make_event_object(
+    event_type: &str,
+    target: Option<JsObject>,
+    current_target: Option<JsObject>,
+    context: &mut Context,
+) -> JsObject {
+    let default_prev_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(|_, _, ctx| {
+            let v = with_bridge(ctx, |b| Ok(b.default_prevented))?;
+            Ok(JsValue::from(v))
+        }),
+    )
+    .name(js_string!("get defaultPrevented"))
+    .build();
+
+    let mut init = ObjectInitializer::new(context);
+    init.property(
+        js_string!("type"),
+        js_string!(event_type),
+        Attribute::READONLY | Attribute::ENUMERABLE,
+    )
+    .property(
+        js_string!("target"),
+        target.map_or(JsValue::null(), JsValue::from),
+        Attribute::READONLY | Attribute::ENUMERABLE,
+    )
+    .property(
+        js_string!("currentTarget"),
+        current_target.map_or(JsValue::null(), JsValue::from),
+        Attribute::READONLY | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("defaultPrevented"),
+        Some(default_prev_get),
+        None,
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(|_, _, ctx| {
+            with_bridge(ctx, |b| {
+                b.default_prevented = true;
+                Ok(())
+            })?;
+            Ok(JsValue::undefined())
+        }),
+        js_string!("preventDefault"),
+        0,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(|_, _, ctx| {
+            with_bridge(ctx, |b| {
+                b.propagation_stopped = true;
+                Ok(())
+            })?;
+            Ok(JsValue::undefined())
+        }),
+        js_string!("stopPropagation"),
+        0,
+    );
+    init.build()
+}
+
+fn make_element_object(node_id: NodeId, context: &mut Context) -> JsObject {
+    let tag_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_tag_name),
+    )
+    .name(js_string!("get tagName"))
+    .build();
+    let id_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_id),
+    )
+    .name(js_string!("get id"))
+    .build();
+    let id_set = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_set_id),
+    )
+    .name(js_string!("set id"))
+    .length(1)
+    .build();
+    let class_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_class_name),
+    )
+    .name(js_string!("get className"))
+    .build();
+    let class_set = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_set_class_name),
+    )
+    .name(js_string!("set className"))
+    .length(1)
+    .build();
+    let text_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_text_content),
+    )
+    .name(js_string!("get textContent"))
+    .build();
+    let text_set = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_set_text_content),
+    )
+    .name(js_string!("set textContent"))
+    .length(1)
+    .build();
+    let html_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_inner_html),
+    )
+    .name(js_string!("get innerHTML"))
+    .build();
+    let html_set = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_set_inner_html),
+    )
+    .name(js_string!("set innerHTML"))
+    .length(1)
+    .build();
+    let parent_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_parent),
+    )
+    .name(js_string!("get parentNode"))
+    .build();
+    let children_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_children),
+    )
+    .name(js_string!("get children"))
+    .build();
+    let style_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_style),
+    )
+    .name(js_string!("get style"))
+    .build();
+    let class_list_get = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_fn_ptr(native_el_get_class_list),
+    )
+    .name(js_string!("get classList"))
+    .build();
+
+    let mut init = ObjectInitializer::with_native_data(node_id.0, context);
+    init.accessor(
+        js_string!("tagName"),
+        Some(tag_get.clone()),
+        None,
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("nodeName"),
+        Some(tag_get),
+        None,
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("id"),
+        Some(id_get),
+        Some(id_set),
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("className"),
+        Some(class_get),
+        Some(class_set),
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("textContent"),
+        Some(text_get.clone()),
+        Some(text_set.clone()),
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("innerText"),
+        Some(text_get),
+        Some(text_set),
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("innerHTML"),
+        Some(html_get),
+        Some(html_set),
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("parentNode"),
+        Some(parent_get.clone()),
+        None,
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("parentElement"),
+        Some(parent_get),
+        None,
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("children"),
+        Some(children_get),
+        None,
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("style"),
+        Some(style_get),
+        None,
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .accessor(
+        js_string!("classList"),
+        Some(class_list_get),
+        None,
+        Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_get_attribute),
+        js_string!("getAttribute"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_set_attribute),
+        js_string!("setAttribute"),
+        2,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_remove_attribute),
+        js_string!("removeAttribute"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_has_attribute),
+        js_string!("hasAttribute"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_append_child),
+        js_string!("appendChild"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_remove_child),
+        js_string!("removeChild"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_remove),
+        js_string!("remove"),
+        0,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_query_selector),
+        js_string!("querySelector"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_query_selector_all),
+        js_string!("querySelectorAll"),
+        1,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_add_event_listener),
+        js_string!("addEventListener"),
+        2,
+    )
+    .function(
+        NativeFunction::from_fn_ptr(native_el_click),
+        js_string!("click"),
+        0,
+    );
+    init.build()
+}
+
+fn extract_node_id(val: &JsValue) -> JsResult<NodeId> {
+    let obj = val.as_object().ok_or_else(|| {
+        JsNativeError::typ().with_message("Expected a Kestrel DOM Element object")
+    })?;
+    let id = obj.downcast_ref::<u32>().ok_or_else(|| {
+        JsNativeError::typ().with_message("Object is not a Kestrel DOM Element")
+    })?;
+    Ok(NodeId(*id))
+}
+
+fn js_value_to_string(val: &JsValue, context: &mut Context) -> String {
+    if val.is_undefined() {
+        return "undefined".to_owned();
+    }
+    if val.is_null() {
+        return "null".to_owned();
+    }
+    val.to_string(context)
+        .map(|s| s.to_std_string_escaped())
+        .unwrap_or_default()
+}
+
+fn log_console(level: ConsoleLevel, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let text = args
+        .iter()
+        .map(|a| js_value_to_string(a, context))
+        .collect::<Vec<_>>()
+        .join(" ");
+    with_bridge(context, |b| {
+        b.console_logs.push(ConsoleMessage { level, text });
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn native_console_log(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    log_console(ConsoleLevel::Log, args, ctx)
+}
+fn native_console_info(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    log_console(ConsoleLevel::Info, args, ctx)
+}
+fn native_console_warn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    log_console(ConsoleLevel::Warn, args, ctx)
+}
+fn native_console_error(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    log_console(ConsoleLevel::Error, args, ctx)
+}
+
+// --- `document` native functions ---
+
+fn native_doc_get_title(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let t = with_dom(ctx, ArenaDom::extract_title)?;
+    Ok(JsValue::from(JsString::from(t)))
+}
+
+fn native_doc_set_title(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let s = js_value_to_string(args.get_or_undefined(0), ctx);
+    with_dom_mut(ctx, true, |dom| dom.set_title(&s))?;
+    Ok(JsValue::undefined())
+}
+
+fn native_doc_get_body(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let body = with_dom(ctx, ArenaDom::body_element)?;
+    Ok(body.map_or(JsValue::null(), |id| JsValue::from(make_element_object(id, ctx))))
+}
+
+fn native_doc_get_document_element(
+    _: &JsValue,
+    _: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let html = with_dom(ctx, ArenaDom::html_element)?;
+    Ok(html.map_or(JsValue::null(), |id| JsValue::from(make_element_object(id, ctx))))
+}
+
+fn native_doc_get_element_by_id(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let id = js_value_to_string(args.get_or_undefined(0), ctx);
+    let found = with_dom(ctx, |dom| dom.get_element_by_id(&id))?;
+    Ok(found.map_or(JsValue::null(), |nid| {
+        JsValue::from(make_element_object(nid, ctx))
+    }))
+}
+
+fn native_doc_query_selector(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let sel = js_value_to_string(args.get_or_undefined(0), ctx);
+    let found = with_dom(ctx, |dom| dom.query_selector(&sel))?;
+    Ok(found.map_or(JsValue::null(), |nid| {
+        JsValue::from(make_element_object(nid, ctx))
+    }))
+}
+
+fn native_doc_query_selector_all(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let sel = js_value_to_string(args.get_or_undefined(0), ctx);
+    let nodes = with_dom(ctx, |dom| dom.query_selector_all(&sel))?;
+    let objs: Vec<JsValue> = nodes
+        .into_iter()
+        .map(|nid| JsValue::from(make_element_object(nid, ctx)))
+        .collect();
+    Ok(JsArray::from_iter(objs, ctx).into())
+}
+
+fn native_doc_create_element(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let tag = js_value_to_string(args.get_or_undefined(0), ctx);
+    let nid = with_dom_mut(ctx, false, |dom| dom.create_element(&tag))?;
+    Ok(JsValue::from(make_element_object(nid, ctx)))
+}
+
+fn native_doc_create_text_node(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let text = js_value_to_string(args.get_or_undefined(0), ctx);
+    let nid = with_dom_mut(ctx, false, |dom| dom.create_text(text))?;
+    Ok(JsValue::from(make_element_object(nid, ctx)))
+}
+
+fn native_doc_add_event_listener(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let ev = js_value_to_string(args.get_or_undefined(0), ctx);
+    if let Some(cb) = args.get_or_undefined(1).as_object() {
+        add_listener(ctx, 0, &ev, cb.clone());
+    }
+    Ok(JsValue::undefined())
+}
+
+fn native_window_add_event_listener(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let ev = js_value_to_string(args.get_or_undefined(0), ctx);
+    if let Some(cb) = args.get_or_undefined(1).as_object() {
+        add_listener(ctx, WINDOW_EVENT_KEY, &ev, cb.clone());
+    }
+    Ok(JsValue::undefined())
+}
+
+// --- `Element` native functions ---
+
+fn native_el_get_tag_name(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let name = with_dom(ctx, |dom| match dom.get(nid) {
+        Some(n) => match n.as_element() {
+            Some(el) => el.tag_name().to_ascii_uppercase(),
+            None => "#text".to_owned(),
+        },
+        None => String::new(),
+    })?;
+    Ok(JsValue::from(JsString::from(name)))
+}
+
+fn native_el_get_id(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let val = with_dom(ctx, |dom| {
+        dom.get_attribute(nid, "id").unwrap_or("").to_owned()
+    })?;
+    Ok(JsValue::from(JsString::from(val)))
+}
+
+fn native_el_set_id(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let val = js_value_to_string(args.get_or_undefined(0), ctx);
+    with_dom_mut(ctx, true, |dom| dom.set_attribute(nid, "id", &val))?;
+    Ok(JsValue::undefined())
+}
+
+fn native_el_get_class_name(
+    this: &JsValue,
+    _: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let val = with_dom(ctx, |dom| {
+        dom.get_attribute(nid, "class").unwrap_or("").to_owned()
+    })?;
+    Ok(JsValue::from(JsString::from(val)))
+}
+
+fn native_el_set_class_name(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let val = js_value_to_string(args.get_or_undefined(0), ctx);
+    with_dom_mut(ctx, true, |dom| dom.set_attribute(nid, "class", &val))?;
+    Ok(JsValue::undefined())
+}
+
+fn native_el_get_text_content(
+    this: &JsValue,
+    _: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let text = with_dom(ctx, |dom| dom.text_content(nid))?;
+    Ok(JsValue::from(JsString::from(text)))
+}
+
+fn native_el_set_text_content(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let text = js_value_to_string(args.get_or_undefined(0), ctx);
+    with_dom_mut(ctx, true, |dom| dom.set_text_content(nid, &text))?;
+    Ok(JsValue::undefined())
+}
+
+fn native_el_get_inner_html(
+    this: &JsValue,
+    _: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let html = with_dom(ctx, |dom| dom.inner_html(nid))?;
+    Ok(JsValue::from(JsString::from(html)))
+}
+
+fn native_el_set_inner_html(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let html = js_value_to_string(args.get_or_undefined(0), ctx);
+    with_dom_mut(ctx, true, |dom| dom.set_inner_html(nid, &html))?;
+    Ok(JsValue::undefined())
+}
+
+fn native_el_get_parent(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let parent = with_dom(ctx, |dom| {
+        dom.parent(nid)
+            .filter(|&p| dom.node(p).as_element().is_some())
+    })?;
+    Ok(parent.map_or(JsValue::null(), |p| {
+        JsValue::from(make_element_object(p, ctx))
+    }))
+}
+
+fn native_el_get_children(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let kids = with_dom(ctx, |dom| {
+        dom.children(nid)
+            .filter(|&c| dom.node(c).as_element().is_some())
+            .collect::<Vec<_>>()
+    })?;
+    let vals: Vec<JsValue> = kids
+        .into_iter()
+        .map(|c| JsValue::from(make_element_object(c, ctx)))
+        .collect();
+    Ok(JsArray::from_iter(vals, ctx).into())
+}
+
+fn native_el_get_style(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let factory = ctx
+        .global_object()
+        .get(js_string!("__kestrelMakeStyleProxy"), ctx)?;
+    if let Some(fn_obj) = factory.as_object() {
+        return fn_obj.call(&JsValue::undefined(), &[JsValue::from(nid.0)], ctx);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn native_el_get_class_list(
+    this: &JsValue,
+    _: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let cl = ObjectInitializer::with_native_data(nid.0, ctx)
+        .function(
+            NativeFunction::from_fn_ptr(native_classlist_add),
+            js_string!("add"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_classlist_remove),
+            js_string!("remove"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_classlist_toggle),
+            js_string!("toggle"),
+            1,
+        )
+        .function(
+            NativeFunction::from_fn_ptr(native_classlist_contains),
+            js_string!("contains"),
+            1,
+        )
+        .build();
+    Ok(JsValue::from(cl))
+}
+
+fn native_classlist_add(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let to_add: Vec<String> = args
+        .iter()
+        .map(|a| js_value_to_string(a, ctx))
+        .filter(|s| !s.is_empty())
+        .collect();
+    with_dom_mut(ctx, true, |dom| {
+        let mut classes: Vec<String> = dom
+            .get_attribute(nid, "class")
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .map(ToOwned::to_owned)
+            .collect();
+        for c in to_add {
+            if !classes.iter().any(|existing| existing == &c) {
+                classes.push(c);
+            }
+        }
+        dom.set_attribute(nid, "class", &classes.join(" "));
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn native_classlist_remove(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let to_remove: Vec<String> = args
+        .iter()
+        .map(|a| js_value_to_string(a, ctx))
+        .collect();
+    with_dom_mut(ctx, true, |dom| {
+        let classes: Vec<&str> = dom
+            .get_attribute(nid, "class")
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .filter(|c| !to_remove.iter().any(|r| r == c))
+            .collect();
+        let joined = classes.join(" ");
+        dom.set_attribute(nid, "class", &joined);
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn native_classlist_toggle(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let cls = js_value_to_string(args.get_or_undefined(0), ctx);
+    let now_present = with_dom_mut(ctx, true, |dom| {
+        let mut classes: Vec<String> = dom
+            .get_attribute(nid, "class")
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .map(ToOwned::to_owned)
+            .collect();
+        let present = if let Some(idx) = classes.iter().position(|c| c == &cls) {
+            classes.remove(idx);
+            false
+        } else {
+            classes.push(cls);
+            true
+        };
+        dom.set_attribute(nid, "class", &classes.join(" "));
+        present
+    })?;
+    Ok(JsValue::from(now_present))
+}
+
+fn native_classlist_contains(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let cls = js_value_to_string(args.get_or_undefined(0), ctx);
+    let has = with_dom(ctx, |dom| {
+        dom.get(nid)
+            .and_then(|n| n.as_element())
+            .is_some_and(|e| e.has_class(&cls))
+    })?;
+    Ok(JsValue::from(has))
+}
+
+fn native_el_get_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let name = js_value_to_string(args.get_or_undefined(0), ctx);
+    let val = with_dom(ctx, |dom| dom.get_attribute(nid, &name).map(ToOwned::to_owned))?;
+    Ok(val.map_or(JsValue::null(), |v| JsValue::from(JsString::from(v))))
+}
+
+fn native_el_set_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let name = js_value_to_string(args.get_or_undefined(0), ctx);
+    let val = js_value_to_string(args.get_or_undefined(1), ctx);
+    with_dom_mut(ctx, true, |dom| dom.set_attribute(nid, &name, &val))?;
+    Ok(JsValue::undefined())
+}
+
+fn native_el_remove_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let name = js_value_to_string(args.get_or_undefined(0), ctx);
+    with_dom_mut(ctx, true, |dom| dom.remove_attribute(nid, &name))?;
+    Ok(JsValue::undefined())
+}
+
+fn native_el_has_attribute(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let name = js_value_to_string(args.get_or_undefined(0), ctx);
+    let has = with_dom(ctx, |dom| dom.get_attribute(nid, &name).is_some())?;
+    Ok(JsValue::from(has))
+}
+
+fn native_el_append_child(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let parent_id = extract_node_id(this)?;
+    let child_val = args.get_or_undefined(0);
+    let child_id = extract_node_id(child_val)?;
+    with_dom_mut(ctx, true, |dom| dom.append_child(parent_id, child_id))?;
+    Ok(child_val.clone())
+}
+
+fn native_el_remove_child(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let _parent_id = extract_node_id(this)?;
+    let child_val = args.get_or_undefined(0);
+    let child_id = extract_node_id(child_val)?;
+    with_dom_mut(ctx, true, |dom| dom.remove_from_parent(child_id))?;
+    Ok(child_val.clone())
+}
+
+fn native_el_remove(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    with_dom_mut(ctx, true, |dom| dom.remove_from_parent(nid))?;
+    Ok(JsValue::undefined())
+}
+
+fn native_el_query_selector(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let sel = js_value_to_string(args.get_or_undefined(0), ctx);
+    let found = with_dom(ctx, |dom| dom.query_selector_within(nid, &sel))?;
+    Ok(found.map_or(JsValue::null(), |id| {
+        JsValue::from(make_element_object(id, ctx))
+    }))
+}
+
+fn native_el_query_selector_all(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let sel = js_value_to_string(args.get_or_undefined(0), ctx);
+    let nodes = with_dom(ctx, |dom| dom.query_selector_all_within(nid, &sel))?;
+    let vals: Vec<JsValue> = nodes
+        .into_iter()
+        .map(|id| JsValue::from(make_element_object(id, ctx)))
+        .collect();
+    Ok(JsArray::from_iter(vals, ctx).into())
+}
+
+fn native_el_add_event_listener(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let event_type = js_value_to_string(args.get_or_undefined(0), ctx).to_ascii_lowercase();
+    if let Some(cb) = args.get_or_undefined(1).as_object() {
+        add_listener(ctx, nid.0, &event_type, cb.clone());
+        if event_type == "click" {
+            with_dom_mut(ctx, false, |dom| dom.set_has_click_listener(nid, true))?;
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+fn native_el_click(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = extract_node_id(this)?;
+    let _ = dispatch_click_inner(ctx, nid);
+    Ok(JsValue::undefined())
+}
+
+// --- Inline style proxy native callbacks ---
+
+fn native_style_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = NodeId(args.get_or_undefined(0).to_u32(ctx)?);
+    let prop = js_value_to_string(args.get_or_undefined(1), ctx);
+    let val = with_dom(ctx, |dom| {
+        let raw = dom.get_attribute(nid, "style").unwrap_or("");
+        if prop == "__cssText" {
+            return raw.to_owned();
+        }
+        let target = if prop.starts_with("--") {
+            prop.clone()
+        } else {
+            prop.to_ascii_lowercase()
+        };
+        let mut found = String::new();
+        for decl in parse_inline_declarations(raw) {
+            if decl.name == target {
+                found = decl.value;
+            }
+        }
+        found
+    })?;
+    Ok(JsValue::from(JsString::from(val)))
+}
+
+fn native_style_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let nid = NodeId(args.get_or_undefined(0).to_u32(ctx)?);
+    let prop = js_value_to_string(args.get_or_undefined(1), ctx);
+    let val = js_value_to_string(args.get_or_undefined(2), ctx);
+
+    with_dom_mut(ctx, true, |dom| {
+        if prop == "__cssText" {
+            dom.set_attribute(nid, "style", &val);
+            return;
+        }
+        let key = if prop.starts_with("--") {
+            prop
+        } else {
+            prop.to_ascii_lowercase()
+        };
+        let raw = dom.get_attribute(nid, "style").unwrap_or("").to_owned();
+        let mut decls = parse_inline_declarations(&raw);
+        decls.retain(|d| d.name != key);
+        if !val.trim().is_empty() {
+            decls.push(crate::css::Declaration {
+                name: key,
+                value: val,
+                important: false,
+            });
+        }
+        let serialized: String = decls
+            .into_iter()
+            .map(|d| {
+                if d.important {
+                    format!("{}: {} !important;", d.name, d.value)
+                } else {
+                    format!("{}: {};", d.name, d.value)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        dom.set_attribute(nid, "style", &serialized);
+    })?;
+    Ok(JsValue::undefined())
+}
+
+// --- `localStorage` native callbacks ---
+
+fn native_storage_length(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let len = with_bridge(ctx, |b| Ok(b.local_storage.len() as u32))?;
+    Ok(JsValue::from(len))
+}
+
+fn native_storage_get_item(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let key = js_value_to_string(args.get_or_undefined(0), ctx);
+    let val = with_bridge(ctx, |b| Ok(b.local_storage.get(&key).cloned()))?;
+    Ok(val.map_or(JsValue::null(), |v| JsValue::from(JsString::from(v))))
+}
+
+fn native_storage_set_item(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let key = js_value_to_string(args.get_or_undefined(0), ctx);
+    let val = js_value_to_string(args.get_or_undefined(1), ctx);
+    with_bridge(ctx, |b| {
+        b.local_storage.insert(key, val);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn native_storage_remove_item(
+    _: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let key = js_value_to_string(args.get_or_undefined(0), ctx);
+    with_bridge(ctx, |b| {
+        b.local_storage.remove(&key);
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn native_storage_clear(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    with_bridge(ctx, |b| {
+        b.local_storage.clear();
+        Ok(())
+    })?;
+    Ok(JsValue::undefined())
+}
+
+// ============================================================================
+// Send + Sync Per-Page JS Handle (Single Process-Wide Lazy JS Worker Thread)
+// ============================================================================
+
+enum JsWorkerCmd {
+    Create {
+        id: u64,
+        url: String,
+        viewport: Viewport,
+        config: JsConfig,
+        reply: mpsc::SyncSender<()>,
+    },
+    SetViewport {
+        id: u64,
+        viewport: Viewport,
+    },
+    EvalScripts {
+        id: u64,
+        dom: ArenaDom,
+        scripts: Vec<String>,
+        reply: mpsc::SyncSender<(ArenaDom, JsExecReport)>,
+    },
+    DispatchClick {
+        id: u64,
+        dom: ArenaDom,
+        target: NodeId,
+        reply: mpsc::SyncSender<(ArenaDom, JsExecReport)>,
+    },
+    Destroy {
+        id: u64,
+    },
+}
+
+static JS_WORKER_TX: OnceLock<mpsc::Sender<JsWorkerCmd>> = OnceLock::new();
+static NEXT_JS_PAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn js_worker_sender() -> &'static mpsc::Sender<JsWorkerCmd> {
+    JS_WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<JsWorkerCmd>();
+        std::thread::Builder::new()
+            .name("kestrel-js-worker".to_owned())
+            .spawn(move || {
+                let mut pages: HashMap<u64, JsRuntime> = HashMap::new();
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        JsWorkerCmd::Create {
+                            id,
+                            url,
+                            viewport,
+                            config,
+                            reply,
+                        } => {
+                            pages.insert(id, JsRuntime::new(&url, viewport, config));
+                            let _ = reply.send(());
+                        }
+                        JsWorkerCmd::SetViewport { id, viewport } => {
+                            if let Some(rt) = pages.get_mut(&id) {
+                                rt.set_viewport(viewport);
+                            }
+                        }
+                        JsWorkerCmd::EvalScripts {
+                            id,
+                            mut dom,
+                            scripts,
+                            reply,
+                        } => {
+                            let report = if let Some(rt) = pages.get_mut(&id) {
+                                let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
+                                rt.eval_scripts(&mut dom, &refs)
+                            } else {
+                                JsExecReport::default()
+                            };
+                            let _ = reply.send((dom, report));
+                        }
+                        JsWorkerCmd::DispatchClick {
+                            id,
+                            mut dom,
+                            target,
+                            reply,
+                        } => {
+                            let report = if let Some(rt) = pages.get_mut(&id) {
+                                rt.dispatch_click(&mut dom, target)
+                            } else {
+                                JsExecReport::default()
+                            };
+                            let _ = reply.send((dom, report));
+                        }
+                        JsWorkerCmd::Destroy { id } => {
+                            pages.remove(&id);
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn kestrel-js-worker thread");
+        tx
+    })
+}
+
+/// Thread-safe (`Send + Sync`) handle to a live per-page Boa JS context.
+///
+/// Pages with no scripts never allocate a `JsPageHandle` (zero JS RAM overhead).
+/// Dropping a `JsPageHandle` deterministically destroys its Boa context.
+#[derive(Debug)]
+pub struct JsPageHandle {
+    id: u64,
+}
+
+impl JsPageHandle {
+    pub fn create(url: &str, viewport: Viewport, config: JsConfig) -> Self {
+        let id = NEXT_JS_PAGE_ID.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let _ = js_worker_sender().send(JsWorkerCmd::Create {
+            id,
+            url: url.to_owned(),
+            viewport,
+            config,
+            reply: reply_tx,
+        });
+        let _ = reply_rx.recv();
+        Self { id }
+    }
+
+    pub fn set_viewport(&self, viewport: Viewport) {
+        let _ = js_worker_sender().send(JsWorkerCmd::SetViewport {
+            id: self.id,
+            viewport,
+        });
+    }
+
+    pub fn eval_scripts(&self, dom: &mut ArenaDom, scripts: Vec<String>) -> JsExecReport {
+        let moved = std::mem::take(dom);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let _ = js_worker_sender().send(JsWorkerCmd::EvalScripts {
+            id: self.id,
+            dom: moved,
+            scripts,
+            reply: reply_tx,
+        });
+        if let Ok((updated_dom, report)) = reply_rx.recv() {
+            *dom = updated_dom;
+            report
+        } else {
+            JsExecReport::default()
+        }
+    }
+
+    pub fn dispatch_click(&self, dom: &mut ArenaDom, target: NodeId) -> JsExecReport {
+        let moved = std::mem::take(dom);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let _ = js_worker_sender().send(JsWorkerCmd::DispatchClick {
+            id: self.id,
+            dom: moved,
+            target,
+            reply: reply_tx,
+        });
+        if let Ok((updated_dom, report)) = reply_rx.recv() {
+            *dom = updated_dom;
+            report
+        } else {
+            JsExecReport::default()
+        }
+    }
+}
+
+impl Drop for JsPageHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = JS_WORKER_TX.get() {
+            let _ = tx.send(JsWorkerCmd::Destroy { id: self.id });
+        }
+    }
+}

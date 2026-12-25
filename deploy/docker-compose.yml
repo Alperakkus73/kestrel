@@ -1,0 +1,147 @@
+# Kestrel Global Search Engine — Multi-Node Container Cluster Blueprint
+#
+# Run locally or on bare-metal Docker hosts:
+#   docker compose -f deploy/docker-compose.yml up --build -d
+#
+# Endpoints:
+#   - Primary Edge Search API + Mobile SERP: http://localhost:8080/search
+#   - JSON Search API:                       http://localhost:8080/api/v1/search?q=istanbul
+#   - Autocomplete API:                      http://localhost:8080/api/v1/suggest?q=ist
+#   - Live Crawl & Index Telemetry:          http://localhost:8080/api/v1/stats
+#   - Secondary Regional Search Node:        http://localhost:8081/healthz
+
+services:
+  kestrel-searchd-primary:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: kestrel-searchd-primary
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    command:
+      - "--bind"
+      - "0.0.0.0:8080"
+      - "--data-dir"
+      - "/var/lib/kestrel"
+      - "--shards"
+      - "8"
+      - "--concurrency"
+      - "16"
+      - "--crawl-delay-ms"
+      - "1000"
+      - "--max-depth"
+      - "3"
+      - "--global-seeds"
+      - "--continuous"
+      - "--rate-limit-rps"
+      - "10"
+      - "--rate-limit-burst"
+      - "30"
+      - "--trust-xff"
+    environment:
+      RUST_LOG: "kestrel_searchd=info,kestrel_crawler=info"
+    volumes:
+      - kestrel_primary_data:/var/lib/kestrel
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "2.0"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - kestrel_mesh
+
+  kestrel-searchd-regional:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: kestrel-searchd-regional
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    command:
+      - "--bind"
+      - "0.0.0.0:8080"
+      - "--data-dir"
+      - "/var/lib/kestrel"
+      - "--shards"
+      - "8"
+      - "--concurrency"
+      - "12"
+      - "--crawl-delay-ms"
+      - "1000"
+      - "--max-depth"
+      - "3"
+      - "--continuous"
+      - "--rate-limit-rps"
+      - "10"
+      - "--rate-limit-burst"
+      - "30"
+      - "--trust-xff"
+    environment:
+      RUST_LOG: "kestrel_searchd=info,kestrel_crawler=info"
+    volumes:
+      - kestrel_regional_data:/var/lib/kestrel
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "2.0"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - kestrel_mesh
+
+  # Dedicated polite crawler worker (enable with `--profile batch-crawler`)
+  # Crawls global seeds up to a bounded budget and persists shards into its own volume.
+  kestrel-crawler-worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: kestrel-crawler-worker
+    profiles: ["batch-crawler"]
+    command:
+      - "--data-dir"
+      - "/var/lib/kestrel"
+      - "--shards"
+      - "8"
+      - "--concurrency"
+      - "32"
+      - "--crawl-delay-ms"
+      - "1000"
+      - "--max-depth"
+      - "4"
+      - "--max-pages"
+      - "50000"
+      - "--global-seeds"
+      - "--crawl-only"
+    environment:
+      RUST_LOG: "kestrel_searchd=info,kestrel_crawler=info"
+    volumes:
+      - kestrel_crawler_data:/var/lib/kestrel
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+          cpus: "4.0"
+    networks:
+      - kestrel_mesh
+
+volumes:
+  kestrel_primary_data:
+  kestrel_regional_data:
+  kestrel_crawler_data:
+
+networks:
+  kestrel_mesh:
+    driver: bridge

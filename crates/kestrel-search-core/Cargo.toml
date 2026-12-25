@@ -1,0 +1,21 @@
+[package]
+name = "kestrel-search-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Independent sharded Tantivy + redb + PageRank + SimHash global search engine core for Kestrel"
+
+[dependencies]
+kestrel-types.workspace = true
+tantivy.workspace = true
+redb.workspace = true
+xxhash-rust.workspace = true
+rust-stemmers.workspace = true
+unicode-normalization.workspace = true
+ahash.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+postcard.workspace = true
+url.workspace = true
+tracing.workspace = true

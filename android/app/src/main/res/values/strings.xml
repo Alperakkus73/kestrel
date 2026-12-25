@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kestrel</string>
+    <string name="omnibox_hint">Search with Kestrel or enter URL</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_forward">Forward</string>
+    <string name="cd_reload">Reload</string>
+    <string name="cd_tabs">Switch tabs</string>
+    <string name="cd_ad_shield">Toggle ad and tracker shield</string>
+    <string name="cd_perf_hud">Toggle performance HUD</string>
+    <string name="cd_settings">Search engine settings</string>
+    <string name="cd_close_tab">Close tab</string>
+    <string name="cd_security">Connection security</string>
+
+    <string name="tabs_sheet_title">Open Tabs</string>
+    <string name="new_tab">New Tab</string>
+    <string name="new_tab_title">Kestrel Start</string>
+
+    <string name="settings_title">Kestrel Search Engine</string>
+    <string name="settings_subtitle">Configure your independent Kestrel Search endpoint. Works offline with the built-in start and SERP renderer if unreachable.</string>
+    <string name="settings_endpoint_hint">Search server URL (e.g. http://10.0.2.2:8080)</string>
+    <string name="settings_preset_emulator">Emulator Host (10.0.2.2:8080)</string>
+    <string name="settings_preset_localhost">Localhost (127.0.0.1:8080)</string>
+    <string name="settings_preset_offline">Offline Embedded Mode</string>
+    <string name="settings_adblock_label">Zero-alloc Ad &amp; Tracker Shield</string>
+    <string name="settings_hud_label">Show Live Performance HUD</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="hud_title">KESTREL ENGINE HUD</string>
+</resources>

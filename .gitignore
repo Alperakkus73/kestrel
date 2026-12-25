@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Android / Gradle build artifacts & generated native libraries
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/.idea/
+/android/*.iml
+/android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.so
+
+# Local search runtime / temporary database artifacts
+/demo-out/search-index/
+/kestrel-data/
+*.redb
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
