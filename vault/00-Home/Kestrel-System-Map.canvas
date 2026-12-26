@@ -1,0 +1,274 @@
+{
+  "nodes": [
+    {
+      "id": "group-android",
+      "type": "group",
+      "x": -820,
+      "y": -440,
+      "width": 520,
+      "height": 420,
+      "color": "2",
+      "label": "Android Hybrid Shell (Kotlin + JNI)"
+    },
+    {
+      "id": "group-browser",
+      "type": "group",
+      "x": -220,
+      "y": -440,
+      "width": 560,
+      "height": 580,
+      "color": "5",
+      "label": "Pure-Rust Browser Core Crates"
+    },
+    {
+      "id": "group-search",
+      "type": "group",
+      "x": 420,
+      "y": -440,
+      "width": 500,
+      "height": 420,
+      "color": "4",
+      "label": "Independent Global Search Engine"
+    },
+    {
+      "id": "group-js-next",
+      "type": "group",
+      "x": -220,
+      "y": 210,
+      "width": 1140,
+      "height": 230,
+      "color": "6",
+      "label": "NEXT PHASE: Custom Rust JS Engine (kestrel-js)"
+    },
+    {
+      "id": "node-home",
+      "type": "file",
+      "file": "00-Home/MOC-Kestrel-Brain.md",
+      "x": -820,
+      "y": 60,
+      "width": 250,
+      "height": 140,
+      "color": "1"
+    },
+    {
+      "id": "node-bootstrap",
+      "type": "file",
+      "file": "00-Home/AI-Session-Bootstrap.md",
+      "x": -550,
+      "y": 60,
+      "width": 250,
+      "height": 140,
+      "color": "3"
+    },
+    {
+      "id": "node-android-shell",
+      "type": "file",
+      "file": "03-Android/Android-Hybrid-Shell.md",
+      "x": -790,
+      "y": -400,
+      "width": 460,
+      "height": 110,
+      "color": "2"
+    },
+    {
+      "id": "node-jni-contract",
+      "type": "file",
+      "file": "03-Android/JNI-23-Symbol-Contract.md",
+      "x": -790,
+      "y": -260,
+      "width": 460,
+      "height": 100,
+      "color": "1"
+    },
+    {
+      "id": "node-kestrel-android",
+      "type": "file",
+      "file": "02-Crates/kestrel-android.md",
+      "x": -790,
+      "y": -135,
+      "width": 460,
+      "height": 95,
+      "color": "2"
+    },
+    {
+      "id": "node-kestrel-net",
+      "type": "file",
+      "file": "02-Crates/kestrel-net.md",
+      "x": -190,
+      "y": -400,
+      "width": 500,
+      "height": 105,
+      "color": "5"
+    },
+    {
+      "id": "node-kestrel-engine",
+      "type": "file",
+      "file": "02-Crates/kestrel-engine.md",
+      "x": -190,
+      "y": -270,
+      "width": 500,
+      "height": 110,
+      "color": "5"
+    },
+    {
+      "id": "node-kestrel-render",
+      "type": "file",
+      "file": "02-Crates/kestrel-render.md",
+      "x": -190,
+      "y": -135,
+      "width": 500,
+      "height": 105,
+      "color": "5"
+    },
+    {
+      "id": "node-kestrel-types",
+      "type": "file",
+      "file": "02-Crates/kestrel-types.md",
+      "x": -190,
+      "y": -5,
+      "width": 500,
+      "height": 115,
+      "color": "3"
+    },
+    {
+      "id": "node-kestrel-crawler",
+      "type": "file",
+      "file": "02-Crates/kestrel-crawler.md",
+      "x": 450,
+      "y": -400,
+      "width": 440,
+      "height": 115,
+      "color": "4"
+    },
+    {
+      "id": "node-kestrel-search-core",
+      "type": "file",
+      "file": "02-Crates/kestrel-search-core.md",
+      "x": 450,
+      "y": -255,
+      "width": 440,
+      "height": 115,
+      "color": "4"
+    },
+    {
+      "id": "node-kestrel-cli",
+      "type": "file",
+      "file": "02-Crates/kestrel-cli.md",
+      "x": 450,
+      "y": -115,
+      "width": 440,
+      "height": 80,
+      "color": "4"
+    },
+    {
+      "id": "node-js-moc",
+      "type": "file",
+      "file": "05-JS-Engine/MOC-Kestrel-JS.md",
+      "x": -190,
+      "y": 250,
+      "width": 350,
+      "height": 150,
+      "color": "6"
+    },
+    {
+      "id": "node-js-spec",
+      "type": "file",
+      "file": "05-JS-Engine/JS-Engine-Architecture-Spec.md",
+      "x": 180,
+      "y": 250,
+      "width": 350,
+      "height": 150,
+      "color": "6"
+    },
+    {
+      "id": "node-js-milestones",
+      "type": "file",
+      "file": "05-JS-Engine/JS-Test262-Milestones.md",
+      "x": 550,
+      "y": 250,
+      "width": 340,
+      "height": 150,
+      "color": "6"
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge-android-jni",
+      "fromNode": "node-android-shell",
+      "fromSide": "bottom",
+      "toNode": "node-jni-contract",
+      "toSide": "top",
+      "label": "23 external fun"
+    },
+    {
+      "id": "edge-jni-rust",
+      "fromNode": "node-jni-contract",
+      "fromSide": "bottom",
+      "toNode": "node-kestrel-android",
+      "toSide": "top",
+      "label": "cdylib 9.2 MiB"
+    },
+    {
+      "id": "edge-android-net",
+      "fromNode": "node-kestrel-android",
+      "fromSide": "right",
+      "toNode": "node-kestrel-net",
+      "toSide": "left",
+      "label": "<500ns AdBlock + Cosmetic"
+    },
+    {
+      "id": "edge-android-engine",
+      "fromNode": "node-kestrel-android",
+      "fromSide": "right",
+      "toNode": "node-kestrel-engine",
+      "toSide": "left",
+      "label": "Lazy LiteMode"
+    },
+    {
+      "id": "edge-android-render",
+      "fromNode": "node-kestrel-android",
+      "fromSide": "right",
+      "toNode": "node-kestrel-render",
+      "toSide": "left",
+      "label": "Zero-Copy DirectByteBuffer"
+    },
+    {
+      "id": "edge-net-search",
+      "fromNode": "node-kestrel-net",
+      "fromSide": "right",
+      "toNode": "node-kestrel-crawler",
+      "toSide": "left",
+      "label": "HTTP /api/v1/search"
+    },
+    {
+      "id": "edge-crawler-search",
+      "fromNode": "node-kestrel-crawler",
+      "fromSide": "bottom",
+      "toNode": "node-kestrel-search-core",
+      "toSide": "top",
+      "label": "SearchBackend trait"
+    },
+    {
+      "id": "edge-engine-js",
+      "fromNode": "node-kestrel-engine",
+      "fromSide": "bottom",
+      "toNode": "node-js-moc",
+      "toSide": "top",
+      "label": "Replace Boa -> kestrel-js"
+    },
+    {
+      "id": "edge-js-spec",
+      "fromNode": "node-js-moc",
+      "fromSide": "right",
+      "toNode": "node-js-spec",
+      "toSide": "left"
+    },
+    {
+      "id": "edge-spec-m",
+      "fromNode": "node-js-spec",
+      "fromSide": "right",
+      "toNode": "node-js-milestones",
+      "toSide": "left"
+    }
+  ]
+}

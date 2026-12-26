@@ -1,0 +1,55 @@
+{
+  "collapse-filter": false,
+  "search": "",
+  "showTags": true,
+  "showAttachments": false,
+  "hideUnresolved": false,
+  "showOrphans": true,
+  "collapse-color-groups": false,
+  "colorGroups": [
+    {
+      "query": "path:00-Home",
+      "color": { "a": 1, "rgb": 16777215 }
+    },
+    {
+      "query": "tag:#browser",
+      "color": { "a": 1, "rgb": 3899382 }
+    },
+    {
+      "query": "tag:#search",
+      "color": { "a": 1, "rgb": 2278750 }
+    },
+    {
+      "query": "tag:#android",
+      "color": { "a": 1, "rgb": 16351261 }
+    },
+    {
+      "query": "tag:#js-engine",
+      "color": { "a": 1, "rgb": 11035639 }
+    },
+    {
+      "query": "tag:#adr",
+      "color": { "a": 1, "rgb": 15381256 }
+    },
+    {
+      "query": "tag:#contract",
+      "color": { "a": 1, "rgb": 15680580 }
+    },
+    {
+      "query": "tag:#ops",
+      "color": { "a": 1, "rgb": 5294575 }
+    }
+  ],
+  "collapse-display": false,
+  "showArrow": true,
+  "textFadeMultiplier": 0,
+  "nodeSizeMultiplier": 1.15,
+  "lineSizeMultiplier": 1,
+  "collapse-forces": false,
+  "centerStrength": 0.45,
+  "repelStrength": 12,
+  "linkStrength": 0.9,
+  "linkDistance": 220,
+  "scale": 0.85,
+  "close": false
+}

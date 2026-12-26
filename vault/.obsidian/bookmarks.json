@@ -1,0 +1,40 @@
+{
+  "items": [
+    {
+      "type": "file",
+      "ctime": 1766700000000,
+      "path": "00-Home/MOC-Kestrel-Brain.md",
+      "title": "Kestrel Brain (Master MOC)"
+    },
+    {
+      "type": "file",
+      "ctime": 1766700000001,
+      "path": "00-Home/AI-Session-Bootstrap.md",
+      "title": "AI Session Bootstrap (Read First)"
+    },
+    {
+      "type": "file",
+      "ctime": 1766700000002,
+      "path": "00-Home/Current-State-Dashboard.md",
+      "title": "Current State Dashboard"
+    },
+    {
+      "type": "file",
+      "ctime": 1766700000003,
+      "path": "00-Home/Kestrel-System-Map.canvas",
+      "title": "Visual System Map (Canvas)"
+    },
+    {
+      "type": "file",
+      "ctime": 1766700000004,
+      "path": "03-Android/JNI-23-Symbol-Contract.md",
+      "title": "JNI 23-Symbol Contract"
+    },
+    {
+      "type": "file",
+      "ctime": 1766700000005,
+      "path": "05-JS-Engine/MOC-Kestrel-JS.md",
+      "title": "Next Phase: Custom JS Engine (kestrel-js)"
+    }
+  ]
+}
