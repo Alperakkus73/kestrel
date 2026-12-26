@@ -1,15 +1,27 @@
-//! Thread-safe, multi-tab pure-Rust mobile browser session (`BrowserSession` + `TabState`).
+//! Ultra-low-RAM hybrid Android browser session (`HybridBrowserSession`) with strictly lazy
+//! pure-Rust Ultra-Lite pipeline (`LiteRuntime`).
 //!
-//! Wires together:
-//! - [`kestrel_net::KestrelNetClient`] (`redb` disk cache, pre-flight AdBlock Shield, mobile UA,
-//!   concurrent CSS + image + script subresource fetching)
-//! - [`kestrel_engine::BrowserEngine`] (with [`FontTextMeasurer`] backed by `kestrel-render`'s
-//!   `FontEngine` for pixel-accurate mobile text wrapping)
-//! - [`kestrel_render::KestrelRenderer`] + [`kestrel_render::ImageCache`] (viewport-culled
-//!   `tiny-skia` rasterization with DPR + pinch-to-zoom scaling)
+//! # Memory Architecture
+//! - **Idle State (`HybridBrowserSession::new`)**: allocates ONLY:
+//!   - `Arc<AdBlockEngine>` (~68.8 KiB, zero-allocation lock-free hot-path reads)
+//!   - `Arc<CosmeticFilterEngine>` (<2 KiB, static built-in YouTube/Reddit/generic rules)
+//!   - `RwLock<TabStore>` (lightweight tab metadata ~1 KiB/tab)
+//!   - `Mutex<LocalHistoryStore>` (0 heap bytes at startup; bounded 2,000 entries; lazy disk I/O)
+//!   - `search_endpoint`, `cache_dir`, `viewport`
+//!   - `lite: Mutex<Option<LiteRuntime>> = None` (**0 Tokio threads, 0 reqwest clients, 0 renderers,
+//!     0 fonts, 0 image caches, 0 DOMs, 0 Boa JS contexts**)
+//! - **Lazy Ultra-Lite Pipeline (`LiteRuntime`)**: materialized ONLY on `lite_navigate` or
+//!   `lite_render_into_slice`, using a 1-worker Tokio runtime (512 KiB stack), mobile low-RAM
+//!   `KestrelNetClient` sharing the same `Arc<AdBlockEngine>`, lazy `FontTextMeasurer`, and
+//!   `KestrelRenderer::new_mobile_low_ram()` (`max_software_dpr = 1.5`, zero-copy
+//!   `rasterize_into_slice`).
+//! - **Instant Release (`lite_release` / `trim_memory(level >= 15)`)**: hibernates Boa JS,
+//!   aggressively trims renderer + network caches, and drops `Option<LiteRuntime>` back to `None`
+//!   (returning Lite RAM to **0 bytes** immediately).
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,23 +30,25 @@ use kestrel_engine::{
     EnginePage, ExtractedScript, TapOutcome,
 };
 use kestrel_net::{
-    csp_set_allows_resource, CspPolicy, KestrelNetClient, NetClientConfig, PageBundle,
-    RequestOptions, DEFAULT_USER_AGENT,
+    csp_set_allows_resource, strip_tracking_params, AdBlockEngine, BlockCategory, CookieStore,
+    CosmeticFilterEngine, CspPolicy, HttpCache, KestrelNetClient, NetClientConfig, PageBundle,
+    RequestOptions, SecurityPolicy, DEFAULT_USER_AGENT,
 };
-use kestrel_render::{ImageCache, KestrelRenderer, RendererConfig};
+use kestrel_render::{ImageCache, KestrelRenderer, MOBILE_MAX_SOFTWARE_DPR};
 use kestrel_types::{
     classify_omnibox_input, ImageData, ImageStore, KestrelError, KestrelResult, NavAction,
-    NavigationResult, PageMetrics, RenderedFrame, ResourceType, SearchResponse, TabSummary,
-    TapResult, Viewport,
+    NavigationResult, PageMetrics, ResourceType, SearchResponse, TapResult, Viewport,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::Url;
 
+use crate::history::{LocalHistoryStore, LocalHistorySuggestion};
 use crate::telemetry::{
-    MemoryBreakdown, NavigationEnvelope, SessionMetricsSnapshot, TabEntryJson, TapEnvelope,
+    LiteRenderResultJson, MemoryBreakdown, NavigationEnvelope, OmniboxResolutionJson, TabMetaJson,
+    TapEnvelope, TelemetrySnapshotJson,
 };
 use crate::text_measurer::FontTextMeasurer;
 
@@ -45,10 +59,16 @@ pub const ABOUT_PAGE_URL: &str = "kestrel://about";
 /// Default search server endpoint used when none is specified.
 pub const DEFAULT_SEARCH_ENDPOINT: &str = "http://10.0.2.2:8080";
 
-const MAX_EXTERNAL_SCRIPTS: usize = 8;
-const MAX_CONCURRENT_SCRIPTS: usize = 4;
+const MAX_EXTERNAL_SCRIPTS: usize = 6;
+const MAX_CONCURRENT_SCRIPTS: usize = 3;
+const LITE_WORKER_STACK_BYTES: usize = 512 * 1024;
 
-/// Configuration for creating a [`BrowserSession`].
+// Android ComponentCallbacks2 trim memory level thresholds.
+const TRIM_LEVEL_RUNNING_LOW: i32 = 10;
+const TRIM_LEVEL_RUNNING_CRITICAL: i32 = 15;
+const TRIM_LEVEL_BACKGROUND: i32 = 40;
+
+/// Configuration for creating a [`HybridBrowserSession`].
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub viewport: Viewport,
@@ -59,28 +79,239 @@ pub struct SessionConfig {
     pub enable_js: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
-    pub cache_max_bytes: usize,
-    pub image_cache_max_bytes: usize,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            viewport: Viewport::default(),
+            viewport: Viewport::new(360, 780, MOBILE_MAX_SOFTWARE_DPR),
             search_endpoint: DEFAULT_SEARCH_ENDPOINT.to_string(),
             cache_dir: None,
             adblock_enabled: true,
             dark_mode: false,
             enable_js: true,
-            connect_timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(6),
             request_timeout: Duration::from_secs(15),
-            cache_max_bytes: 32 * 1024 * 1024,
-            image_cache_max_bytes: 16 * 1024 * 1024,
         }
     }
 }
 
-/// Single navigation entry inside a tab's back/forward history stack.
+/// Converts an Android JNI `resourceType` integer (`0..=7`) into [`ResourceType`].
+#[inline]
+pub const fn resource_type_from_code(code: i32) -> ResourceType {
+    match code {
+        0 => ResourceType::Document,
+        1 => ResourceType::Script,
+        2 => ResourceType::Stylesheet,
+        3 => ResourceType::Image,
+        4 => ResourceType::Font,
+        5 => ResourceType::Xhr,
+        6 => ResourceType::Media,
+        _ => ResourceType::Other,
+    }
+}
+
+/// Converts a [`BlockCategory`] decision into a JNI status code (`0` = allow, `>0` = blocked).
+#[inline]
+pub const fn block_category_to_code(cat: Option<BlockCategory>) -> i32 {
+    match cat {
+        None => 0,
+        Some(BlockCategory::Ads) => 1,
+        Some(BlockCategory::Tracker) => 2,
+        Some(BlockCategory::Analytics) => 3,
+        Some(BlockCategory::Fingerprinting) => 4,
+        Some(BlockCategory::CookieNag) => 5,
+        Some(BlockCategory::Malware) => 6,
+        Some(BlockCategory::Custom) => 7,
+    }
+}
+
+/// Lightweight metadata entry for a browser tab (~1 KiB or less per tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabMeta {
+    pub id: u32,
+    pub url: String,
+    pub title: String,
+    pub lite_mode: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub blocked_requests: u32,
+}
+
+impl TabMeta {
+    fn new_start(id: u32, lite_mode: bool) -> Self {
+        Self {
+            id,
+            url: START_PAGE_URL.to_string(),
+            title: "Kestrel Start".to_string(),
+            lite_mode,
+            can_go_back: false,
+            can_go_forward: false,
+            blocked_requests: 0,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.url.capacity() + self.title.capacity()
+    }
+}
+
+/// Lightweight Rust-backed tab registry shared across Full-Web (hibernated) and Lite modes.
+pub struct TabStore {
+    tabs: Vec<TabMeta>,
+    active_tab_id: u32,
+    next_tab_id: u32,
+}
+
+impl TabStore {
+    fn new() -> Self {
+        // Starts at ID 0 to match `TabHibernationManager.kt`'s initial tab ID.
+        Self {
+            tabs: vec![TabMeta::new_start(0, false)],
+            active_tab_id: 0,
+            next_tab_id: 1,
+        }
+    }
+
+    fn new_tab(&mut self, lite_mode: bool) -> u32 {
+        while self.tabs.iter().any(|t| t.id == self.next_tab_id) {
+            self.next_tab_id = self.next_tab_id.saturating_add(1);
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        self.tabs.push(TabMeta::new_start(id, lite_mode));
+        self.active_tab_id = id;
+        id
+    }
+
+    fn switch_tab(&mut self, tab_id: u32) -> bool {
+        if self.tabs.iter().any(|t| t.id == tab_id) {
+            self.active_tab_id = tab_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close_tab(&mut self, tab_id: u32) -> bool {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+
+        if self.tabs.len() == 1 {
+            // Reset sole tab in-place keeping its ID (mirrors `TabHibernationManager.closeTab`).
+            let sole = &mut self.tabs[0];
+            sole.url = START_PAGE_URL.to_string();
+            sole.title = "Kestrel Start".to_string();
+            sole.can_go_back = false;
+            sole.can_go_forward = false;
+            sole.blocked_requests = 0;
+            self.active_tab_id = sole.id;
+            return true;
+        }
+
+        let was_active = self.active_tab_id == tab_id;
+        self.tabs.remove(pos);
+        if was_active {
+            let next_pos = pos.saturating_sub(1).min(self.tabs.len() - 1);
+            self.active_tab_id = self.tabs[next_pos].id;
+        }
+        true
+    }
+
+    fn set_tab_meta(&mut self, tab_id: u32, url: &str, title: &str, lite_mode: bool) {
+        let clean_url = if url.trim().is_empty() {
+            START_PAGE_URL
+        } else {
+            url.trim()
+        };
+        let clean_title = if title.trim().is_empty() {
+            if clean_url.eq_ignore_ascii_case(START_PAGE_URL) {
+                "Kestrel Start"
+            } else {
+                clean_url
+            }
+        } else {
+            title.trim()
+        };
+
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.url.clear();
+            tab.url.push_str(clean_url);
+            tab.title.clear();
+            tab.title.push_str(clean_title);
+            tab.lite_mode = lite_mode;
+        } else {
+            self.tabs.push(TabMeta {
+                id: tab_id,
+                url: clean_url.to_string(),
+                title: clean_title.to_string(),
+                lite_mode,
+                can_go_back: false,
+                can_go_forward: false,
+                blocked_requests: 0,
+            });
+            if tab_id >= self.next_tab_id {
+                self.next_tab_id = tab_id.saturating_add(1);
+            }
+        }
+    }
+
+    fn update_active_from_lite(
+        &mut self,
+        url: &str,
+        title: &str,
+        can_go_back: bool,
+        can_go_forward: bool,
+        blocked_requests: u32,
+    ) {
+        let active_id = self.active_tab_id;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active_id) {
+            tab.url = url.to_string();
+            tab.title = title.to_string();
+            tab.lite_mode = true;
+            tab.can_go_back = can_go_back;
+            tab.can_go_forward = can_go_forward;
+            tab.blocked_requests = blocked_requests;
+        }
+    }
+
+    fn list_json_entries(&self) -> Vec<TabMetaJson> {
+        self.tabs
+            .iter()
+            .map(|t| {
+                let is_active = t.id == self.active_tab_id;
+                let is_start = t.url.eq_ignore_ascii_case(START_PAGE_URL);
+                TabMetaJson {
+                    id: t.id,
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    lite_mode: t.lite_mode,
+                    active: is_active,
+                    hibernated: !is_active && !is_start && !t.lite_mode,
+                    can_go_back: t.can_go_back,
+                    can_go_forward: t.can_go_forward,
+                    blocked_requests: t.blocked_requests,
+                }
+            })
+            .collect()
+    }
+
+    fn trim_memory(&mut self) {
+        self.tabs.shrink_to_fit();
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        let mut bytes =
+            std::mem::size_of::<Self>() + self.tabs.capacity() * std::mem::size_of::<TabMeta>();
+        for tab in &self.tabs {
+            bytes += tab.heap_bytes();
+        }
+        bytes
+    }
+}
+
+/// Single navigation entry inside Lite mode's back/forward history stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
     pub url: String,
@@ -89,40 +320,45 @@ pub struct HistoryEntry {
     pub scroll_y: f32,
 }
 
-/// Complete live state for a single browser tab.
-pub struct TabState {
-    pub id: u32,
-    pub page: EnginePage,
-    pub final_url: String,
-    pub status_code: u16,
-    pub scroll_x: f32,
-    pub scroll_y: f32,
-    pub blocked_requests: u32,
-    pub display_list_paint_ms: f64,
-    pub last_raster_ms: f64,
-    pub history: Vec<HistoryEntry>,
-    pub history_index: usize,
-    pub last_error: Option<String>,
+#[derive(Debug, Clone, Copy)]
+enum HistoryMode {
+    Push,
+    RestoreAt {
+        index: usize,
+        scroll_x: f32,
+        scroll_y: f32,
+    },
 }
 
-impl TabState {
-    fn new_start(id: u32, engine: &BrowserEngine, viewport: Viewport) -> Self {
-        let mut page = engine.load_start_page(viewport);
-        page.url = START_PAGE_URL.to_string();
-        let title = non_empty_title(&page.title, START_PAGE_URL);
+struct LitePageState {
+    page: EnginePage,
+    final_url: String,
+    status_code: u16,
+    scroll_x: f32,
+    scroll_y: f32,
+    blocked_requests: u32,
+    display_list_paint_ms: f64,
+    last_raster_ms: f64,
+    history: Vec<HistoryEntry>,
+    history_index: usize,
+    last_error: Option<String>,
+}
+
+impl LitePageState {
+    fn new_from_page(page: EnginePage, final_url: String, status_code: u16) -> Self {
+        let title = non_empty_title(&page.title, &final_url);
         let dl_paint_ms = page.metrics.paint_ms;
         Self {
-            id,
             page,
-            final_url: START_PAGE_URL.to_string(),
-            status_code: 200,
+            final_url: final_url.clone(),
+            status_code,
             scroll_x: 0.0,
             scroll_y: 0.0,
             blocked_requests: 0,
             display_list_paint_ms: dl_paint_ms,
             last_raster_ms: 0.0,
             history: vec![HistoryEntry {
-                url: START_PAGE_URL.to_string(),
+                url: final_url,
                 title,
                 scroll_x: 0.0,
                 scroll_y: 0.0,
@@ -133,22 +369,21 @@ impl TabState {
     }
 
     #[inline]
-    pub fn can_go_back(&self) -> bool {
+    fn can_go_back(&self) -> bool {
         self.history_index > 0
     }
 
     #[inline]
-    pub fn can_go_forward(&self) -> bool {
+    fn can_go_forward(&self) -> bool {
         self.history_index + 1 < self.history.len()
     }
 
     #[inline]
-    pub fn title(&self) -> String {
+    fn title(&self) -> String {
         non_empty_title(&self.page.title, &self.final_url)
     }
 
-    /// Clamps `(scroll_x, scroll_y)` strictly within `0..=max_scroll` for the given viewport.
-    pub fn clamp_scroll(&mut self, viewport: Viewport) {
+    fn clamp_scroll(&mut self, viewport: Viewport) {
         let max_x = (self.page.display_list.content_width - viewport.width as f32).max(0.0);
         let max_y = (self.page.content_height - viewport.height as f32).max(0.0);
         self.scroll_x = if self.scroll_x.is_finite() {
@@ -171,58 +406,20 @@ impl TabState {
         m.estimated_memory_bytes = mem_bytes;
         m
     }
-}
 
-struct SessionState {
-    viewport: Viewport,
-    zoom: f32,
-    tabs: Vec<TabState>,
-    active_tab_id: u32,
-    next_tab_id: u32,
-    renderer: KestrelRenderer,
-    last_frame_width: u32,
-    last_frame_height: u32,
-}
-
-impl SessionState {
-    fn active_tab(&self) -> &TabState {
-        self.tabs
-            .iter()
-            .find(|t| t.id == self.active_tab_id)
-            .unwrap_or_else(|| &self.tabs[0])
-    }
-
-    fn active_tab_mut(&mut self) -> &mut TabState {
-        let active_id = self.active_tab_id;
-        if let Some(pos) = self.tabs.iter().position(|t| t.id == active_id) {
-            &mut self.tabs[pos]
-        } else {
-            self.active_tab_id = self.tabs[0].id;
-            &mut self.tabs[0]
+    fn estimated_memory_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.page.estimated_memory_bytes()
+            + self.final_url.capacity()
+            + self.history.capacity() * std::mem::size_of::<HistoryEntry>();
+        for h in &self.history {
+            bytes += h.url.capacity() + h.title.capacity();
         }
+        if let Some(ref err) = self.last_error {
+            bytes += err.capacity();
+        }
+        bytes
     }
-
-    fn tab_mut_by_id(&mut self, tab_id: u32) -> Option<&mut TabState> {
-        self.tabs.iter_mut().find(|t| t.id == tab_id)
-    }
-
-    fn total_dom_memory_bytes(&self) -> usize {
-        self.tabs
-            .iter()
-            .map(|t| t.page.estimated_memory_bytes())
-            .sum()
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum HistoryMode {
-    Push,
-    ReplaceCurrent,
-    RestoreAt {
-        index: usize,
-        scroll_x: f32,
-        scroll_y: f32,
-    },
 }
 
 struct LoadedPageArtifact {
@@ -235,74 +432,48 @@ struct LoadedPageArtifact {
     error: Option<String>,
 }
 
-/// Complete, thread-safe (`Send + Sync`), multi-tab pure-Rust Kestrel mobile browser session.
-pub struct BrowserSession {
-    runtime: Runtime,
+/// Strictly lazy pure-Rust Ultra-Lite rendering & networking runtime.
+///
+/// Allocated ONLY when Lite mode actually navigates or renders, and completely dropped
+/// (returning to `0` bytes) on [`HybridBrowserSession::lite_release`] or critical memory pressure.
+struct LiteRuntime {
+    runtime: Option<Runtime>,
     net: KestrelNetClient,
     engine: BrowserEngine,
     measurer: Arc<FontTextMeasurer>,
-    search_endpoint: String,
+    renderer: KestrelRenderer,
+    active_page: Option<LitePageState>,
+    zoom: f32,
     dark_mode: bool,
-    state: Mutex<SessionState>,
 }
 
-impl BrowserSession {
-    /// Creates a new mobile browser session using Android JNI constructor parameters.
-    pub fn new(
-        width: u32,
-        height: u32,
-        dpr: f32,
-        search_endpoint: impl Into<String>,
-        cache_dir: impl Into<String>,
+impl LiteRuntime {
+    fn new(
+        adblock: Arc<AdBlockEngine>,
+        cache_dir: Option<PathBuf>,
+        dark_mode: bool,
+        enable_js: bool,
+        connect_timeout: Duration,
+        request_timeout: Duration,
     ) -> KestrelResult<Self> {
-        let raw_endpoint = search_endpoint.into();
-        let trimmed_endpoint = raw_endpoint.trim();
-        let normalized_endpoint = if trimmed_endpoint.is_empty() {
-            DEFAULT_SEARCH_ENDPOINT.to_string()
-        } else {
-            trimmed_endpoint.trim_end_matches('/').to_string()
-        };
-
-        let raw_cache = cache_dir.into();
-        let trimmed_cache = raw_cache.trim();
-        let cache_path = if trimmed_cache.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(trimmed_cache))
-        };
-
-        Self::with_config(SessionConfig {
-            viewport: Viewport::new(width, height, dpr),
-            search_endpoint: normalized_endpoint,
-            cache_dir: cache_path,
-            ..SessionConfig::default()
-        })
-    }
-
-    /// Creates a new mobile browser session from an explicit [`SessionConfig`].
-    pub fn with_config(config: SessionConfig) -> KestrelResult<Self> {
-        let viewport = Viewport::new(config.viewport.width, config.viewport.height, config.viewport.dpr);
-
-        // Single-threaded epoll Tokio runtime: zero extra idle OS threads / stacks on mobile,
-        // while still multiplexing concurrent HTTP/2 + subresource fetches via JoinSet.
-        let runtime = RuntimeBuilder::new_current_thread()
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(LITE_WORKER_STACK_BYTES)
+            .thread_name("kestrel-lite-io")
             .enable_all()
             .build()
-            .map_err(|e| KestrelError::Other(format!("failed to create Tokio runtime: {e}")))?;
+            .map_err(|e| KestrelError::Other(format!("failed to create Lite Tokio runtime: {e}")))?;
 
-        let mut net_cfg = NetClientConfig::default()
+        let mut net_cfg = NetClientConfig::mobile_low_ram()
             .with_user_agent(DEFAULT_USER_AGENT)
-            .with_adblock_enabled(config.adblock_enabled)
-            .with_timeouts(config.connect_timeout, config.request_timeout)
-            .with_cache_max_bytes(config.cache_max_bytes);
-        if let Some(ref dir) = config.cache_dir {
-            net_cfg = net_cfg.with_cache_dir(dir.clone());
+            .with_adblock_enabled(adblock.is_enabled())
+            .with_timeouts(connect_timeout, request_timeout);
+        if let Some(dir) = cache_dir {
+            net_cfg = net_cfg.with_cache_dir(dir);
         }
 
-        // Open redb disk cache when configured; fall back cleanly to in-memory LRU if
-        // the storage directory is read-only or temporarily unavailable on Android.
-        let net = match KestrelNetClient::new(net_cfg.clone()) {
-            Ok(client) => client,
+        let cache = match HttpCache::open(net_cfg.cache_dir.as_deref(), net_cfg.cache_max_bytes) {
+            Ok(c) => Arc::new(c),
             Err(err) if net_cfg.cache_dir.is_some() => {
                 tracing::warn!(
                     error = %err,
@@ -310,577 +481,35 @@ impl BrowserSession {
                     "failed to open redb cache on disk; falling back to in-memory LRU cache"
                 );
                 net_cfg.cache_dir = None;
-                KestrelNetClient::new(net_cfg)?
+                Arc::new(HttpCache::open(None, net_cfg.cache_max_bytes)?)
             }
             Err(err) => return Err(err),
         };
+        let cookies = Arc::new(CookieStore::new(net_cfg.cookie_config.clone()));
+        let security = Arc::new(SecurityPolicy::new(net_cfg.security_config.clone()));
 
-        let measurer = Arc::new(FontTextMeasurer::new());
+        let net =
+            KestrelNetClient::with_components(net_cfg, adblock, cache, cookies, security, None)?;
+
+        let measurer = Arc::new(FontTextMeasurer::new_lazy());
         let engine_cfg = EngineConfig {
-            enable_js: config.enable_js,
-            dark_mode: config.dark_mode,
+            enable_js,
+            dark_mode,
             ..EngineConfig::default()
         };
         let engine = BrowserEngine::with_text_measurer(engine_cfg, Arc::clone(&measurer) as Arc<_>);
-
-        let renderer_cfg = RendererConfig {
-            image_cache_max_bytes: config.image_cache_max_bytes,
-            ..RendererConfig::default()
-        };
-        let renderer = KestrelRenderer::with_config(renderer_cfg);
-
-        let initial_tab = TabState::new_start(1, &engine, viewport);
-        let state = SessionState {
-            viewport,
-            zoom: 1.0,
-            tabs: vec![initial_tab],
-            active_tab_id: 1,
-            next_tab_id: 2,
-            renderer,
-            last_frame_width: viewport.physical_width(),
-            last_frame_height: viewport.physical_height(),
-        };
-
-        let search_endpoint = config
-            .search_endpoint
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
+        let renderer = KestrelRenderer::new_mobile_low_ram();
 
         Ok(Self {
-            runtime,
+            runtime: Some(runtime),
             net,
             engine,
             measurer,
-            search_endpoint,
-            dark_mode: config.dark_mode,
-            state: Mutex::new(state),
+            renderer,
+            active_page: None,
+            zoom: 1.0,
+            dark_mode,
         })
-    }
-
-    /// Returns a reference to the underlying [`KestrelNetClient`].
-    #[inline]
-    pub fn net_client(&self) -> &KestrelNetClient {
-        &self.net
-    }
-
-    /// Returns the currently configured Kestrel Search server endpoint.
-    #[inline]
-    pub fn search_endpoint(&self) -> &str {
-        &self.search_endpoint
-    }
-
-    /// Returns the current logical viewport.
-    pub fn viewport(&self) -> Viewport {
-        self.state.lock().viewport
-    }
-
-    /// Returns the ID of the active tab.
-    pub fn active_tab_id(&self) -> u32 {
-        self.state.lock().active_tab_id
-    }
-
-    /// Returns the current pinch-zoom factor.
-    pub fn zoom(&self) -> f32 {
-        self.state.lock().zoom
-    }
-
-    /// Sets the pinch-zoom factor (clamped to `0.5..=5.0`).
-    pub fn set_zoom(&self, zoom: f32) {
-        if zoom.is_finite() && zoom > 0.0 {
-            self.state.lock().zoom = zoom.clamp(0.5, 5.0);
-        }
-    }
-
-    /// Navigates the active tab according to omnibox classification (`LoadUrl` or `SearchQuery`).
-    pub fn navigate(&self, input: &str) -> NavigationResult {
-        self.navigate_envelope(input).navigation
-    }
-
-    /// Navigates the active tab and returns the enriched Kotlin/JNI [`NavigationEnvelope`].
-    pub fn navigate_envelope(&self, input: &str) -> NavigationEnvelope {
-        let (target_tab_id, viewport) = {
-            let st = self.state.lock();
-            (st.active_tab_id, st.viewport)
-        };
-        let artifact = self.load_omnibox_input(input, viewport, false);
-        self.commit_loaded_page(target_tab_id, artifact, HistoryMode::Push)
-    }
-
-    /// Serializes [`Self::navigate_envelope`] to JSON for JNI transport.
-    pub fn navigate_json(&self, input: &str) -> String {
-        let env = self.navigate_envelope(input);
-        serde_json::to_string(&env)
-            .unwrap_or_else(|_| r#"{"ok":false,"action":"error","error":"JSON encode error"}"#.into())
-    }
-
-    /// Reloads the active tab's current URL (bypassing the HTTP cache for network URLs).
-    pub fn reload(&self) -> NavigationResult {
-        self.reload_envelope().navigation
-    }
-
-    /// Reloads the active tab and returns the enriched Kotlin/JNI [`NavigationEnvelope`].
-    pub fn reload_envelope(&self) -> NavigationEnvelope {
-        let (target_tab_id, viewport, current_url) = {
-            let st = self.state.lock();
-            let tab = st.active_tab();
-            (tab.id, st.viewport, tab.final_url.clone())
-        };
-        let artifact = self.load_omnibox_input(&current_url, viewport, true);
-        self.commit_loaded_page(target_tab_id, artifact, HistoryMode::ReplaceCurrent)
-    }
-
-    /// Serializes [`Self::reload_envelope`] to JSON for JNI transport.
-    pub fn reload_json(&self) -> String {
-        let env = self.reload_envelope();
-        serde_json::to_string(&env)
-            .unwrap_or_else(|_| r#"{"ok":false,"action":"error","error":"JSON encode error"}"#.into())
-    }
-
-    /// Updates the viewport dimensions + DPR and re-layouts the active tab.
-    pub fn resize(&self, width: u32, height: u32, dpr: f32) {
-        let vp = Viewport::new(width, height, dpr);
-        let mut st = self.state.lock();
-        if st.viewport == vp {
-            return;
-        }
-        st.viewport = vp;
-        st.last_frame_width = vp.physical_width();
-        st.last_frame_height = vp.physical_height();
-        let tab = st.active_tab_mut();
-        tab.page.resize(vp);
-        tab.display_list_paint_ms = tab.page.metrics.paint_ms;
-        tab.clamp_scroll(vp);
-    }
-
-    /// Scrolls the active tab by `(delta_x, delta_y)` logical CSS pixels with `0..=max_scroll` clamping.
-    pub fn scroll(&self, delta_x: f32, delta_y: f32) {
-        let dx = if delta_x.is_finite() { delta_x } else { 0.0 };
-        let dy = if delta_y.is_finite() { delta_y } else { 0.0 };
-        let mut st = self.state.lock();
-        let vp = st.viewport;
-        let tab = st.active_tab_mut();
-        tab.scroll_x += dx;
-        tab.scroll_y += dy;
-        tab.clamp_scroll(vp);
-    }
-
-    /// Handles a tap gesture at viewport-space CSS logical coordinates `(x, y)`.
-    ///
-    /// - `TapOutcome::Navigate { href, .. }` automatically navigates the active tab to `href`.
-    /// - `TapOutcome::JsHandled { .. }` runs JS click handlers and re-layouts mutated DOM in place.
-    pub fn tap(&self, x: f32, y: f32) -> TapResult {
-        self.tap_envelope(x, y).tap
-    }
-
-    /// Handles a tap gesture and returns the enriched Kotlin/JNI [`TapEnvelope`].
-    pub fn tap_envelope(&self, x: f32, y: f32) -> TapEnvelope {
-        if !x.is_finite() || !y.is_finite() {
-            return self.make_tap_none_envelope();
-        }
-
-        let outcome = {
-            let mut st = self.state.lock();
-            let vp = st.viewport;
-            let tab = st.active_tab_mut();
-            let content_x = x + tab.scroll_x;
-            let scroll_y = tab.scroll_y;
-            let out = tab.page.handle_tap(content_x, y, scroll_y);
-            if matches!(
-                out,
-                TapOutcome::JsHandled { relayout: true, .. }
-                    | TapOutcome::Navigate { relayout: true, .. }
-            ) {
-                tab.display_list_paint_ms = tab.page.metrics.paint_ms;
-                tab.clamp_scroll(vp);
-            }
-            out
-        };
-
-        match outcome {
-            TapOutcome::None => self.make_tap_none_envelope(),
-            TapOutcome::JsHandled { .. } => {
-                let st = self.state.lock();
-                let mem = self.compute_memory_locked(&st);
-                let tab = st.active_tab();
-                TapEnvelope {
-                    tap: TapResult {
-                        hit_link: None,
-                        navigated: false,
-                        navigation: None,
-                    },
-                    ok: true,
-                    action: "js".to_string(),
-                    title: tab.title(),
-                    final_url: tab.final_url.clone(),
-                    can_go_back: tab.can_go_back(),
-                    can_go_forward: tab.can_go_forward(),
-                    width: st.viewport.physical_width(),
-                    height: st.viewport.physical_height(),
-                    metrics: tab.effective_metrics(mem.reported_bytes),
-                    error: None,
-                }
-            }
-            TapOutcome::Navigate { href, .. } => {
-                let nav_env = self.navigate_envelope(&href);
-                TapEnvelope {
-                    tap: TapResult {
-                        hit_link: Some(href),
-                        navigated: true,
-                        navigation: Some(nav_env.navigation.clone()),
-                    },
-                    ok: nav_env.ok,
-                    action: "link".to_string(),
-                    title: nav_env.navigation.title,
-                    final_url: nav_env.navigation.final_url,
-                    can_go_back: nav_env.can_go_back,
-                    can_go_forward: nav_env.can_go_forward,
-                    width: nav_env.width,
-                    height: nav_env.height,
-                    metrics: nav_env.navigation.metrics,
-                    error: nav_env.navigation.error,
-                }
-            }
-        }
-    }
-
-    /// Serializes [`Self::tap_envelope`] to JSON for JNI transport.
-    pub fn tap_json(&self, x: f32, y: f32) -> String {
-        let env = self.tap_envelope(x, y);
-        serde_json::to_string(&env)
-            .unwrap_or_else(|_| r#"{"ok":true,"navigated":false,"action":"none"}"#.into())
-    }
-
-    /// Navigates backward in the active tab's history stack. Returns `true` if navigation occurred.
-    pub fn back(&self) -> bool {
-        let target = {
-            let mut st = self.state.lock();
-            let vp = st.viewport;
-            let tab = st.active_tab_mut();
-            if !tab.can_go_back() {
-                return false;
-            }
-            // Save scroll position for the entry we are leaving.
-            let cur_idx = tab.history_index;
-            if let Some(cur) = tab.history.get_mut(cur_idx) {
-                cur.scroll_x = tab.scroll_x;
-                cur.scroll_y = tab.scroll_y;
-            }
-            let prev_idx = cur_idx - 1;
-            let entry = tab.history[prev_idx].clone();
-            (tab.id, vp, prev_idx, entry)
-        };
-
-        let (tab_id, viewport, prev_idx, entry) = target;
-        let artifact = self.load_omnibox_input(&entry.url, viewport, false);
-        self.commit_loaded_page(
-            tab_id,
-            artifact,
-            HistoryMode::RestoreAt {
-                index: prev_idx,
-                scroll_x: entry.scroll_x,
-                scroll_y: entry.scroll_y,
-            },
-        );
-        true
-    }
-
-    /// Navigates forward in the active tab's history stack. Returns `true` if navigation occurred.
-    pub fn forward(&self) -> bool {
-        let target = {
-            let mut st = self.state.lock();
-            let vp = st.viewport;
-            let tab = st.active_tab_mut();
-            if !tab.can_go_forward() {
-                return false;
-            }
-            let cur_idx = tab.history_index;
-            if let Some(cur) = tab.history.get_mut(cur_idx) {
-                cur.scroll_x = tab.scroll_x;
-                cur.scroll_y = tab.scroll_y;
-            }
-            let next_idx = cur_idx + 1;
-            let entry = tab.history[next_idx].clone();
-            (tab.id, vp, next_idx, entry)
-        };
-
-        let (tab_id, viewport, next_idx, entry) = target;
-        let artifact = self.load_omnibox_input(&entry.url, viewport, false);
-        self.commit_loaded_page(
-            tab_id,
-            artifact,
-            HistoryMode::RestoreAt {
-                index: next_idx,
-                scroll_x: entry.scroll_x,
-                scroll_y: entry.scroll_y,
-            },
-        );
-        true
-    }
-
-    /// Rasterizes the active tab's current scrolled viewport into straight RGBA8888 pixels.
-    pub fn render_rgba(&self) -> Vec<u8> {
-        match self.render_frame() {
-            Ok(frame) => frame.rgba,
-            Err(err) => {
-                tracing::error!(error = %err, "kestrel render_rgba failed");
-                Vec::new()
-            }
-        }
-    }
-
-    /// Rasterizes the active tab's current scrolled viewport into a complete [`RenderedFrame`].
-    pub fn render_frame(&self) -> KestrelResult<RenderedFrame> {
-        let empty_store = ImageStore::new();
-        let mut st = self.state.lock();
-        let vp = st.viewport;
-        let zoom = st.zoom;
-
-        // Ensure the active tab's layout matches the current viewport before rasterizing.
-        {
-            let tab = st.active_tab_mut();
-            if tab.page.viewport != vp {
-                tab.page.resize(vp);
-                tab.display_list_paint_ms = tab.page.metrics.paint_ms;
-                tab.clamp_scroll(vp);
-            }
-        }
-
-        let active_id = st.active_tab_id;
-        let tab_idx = st
-            .tabs
-            .iter()
-            .position(|t| t.id == active_id)
-            .unwrap_or(0);
-
-        let SessionState {
-            ref mut tabs,
-            ref mut renderer,
-            ref mut last_frame_width,
-            ref mut last_frame_height,
-            ..
-        } = *st;
-
-        let tab = &mut tabs[tab_idx];
-        let mut frame = renderer.rasterize_frame_scrolled(
-            &tab.page.display_list,
-            &empty_store,
-            vp,
-            tab.scroll_x,
-            tab.scroll_y,
-            zoom,
-        )?;
-        let raster_ms = renderer.last_frame_stats().raster_ms;
-        tab.last_raster_ms = raster_ms;
-        *last_frame_width = frame.width;
-        *last_frame_height = frame.height;
-
-        let title = tab.title();
-        let final_url = tab.final_url.clone();
-
-        let mem = self.compute_memory_locked(&st);
-        let tab = st.active_tab();
-        frame.metrics = tab.effective_metrics(mem.reported_bytes);
-        frame.title = title;
-        frame.final_url = final_url;
-        Ok(frame)
-    }
-
-    /// Returns the active tab's [`PageMetrics`] including real DOM + renderer + process RSS memory.
-    pub fn get_metrics(&self) -> PageMetrics {
-        self.get_metrics_snapshot().metrics
-    }
-
-    /// Returns the full session telemetry snapshot matching Android's `EngineMetricsSnapshot`.
-    pub fn get_metrics_snapshot(&self) -> SessionMetricsSnapshot {
-        let st = self.state.lock();
-        let mem = self.compute_memory_locked(&st);
-        let tab = st.active_tab();
-        let metrics = tab.effective_metrics(mem.reported_bytes);
-        SessionMetricsSnapshot {
-            title: tab.title(),
-            final_url: tab.final_url.clone(),
-            width: st.last_frame_width.max(st.viewport.physical_width()),
-            height: st.last_frame_height.max(st.viewport.physical_height()),
-            scroll_x: tab.scroll_x,
-            scroll_y: tab.scroll_y,
-            can_go_back: tab.can_go_back(),
-            can_go_forward: tab.can_go_forward(),
-            ad_block_enabled: self.net.is_adblock_enabled(),
-            active_tab_id: tab.id,
-            tab_count: st.tabs.len(),
-            dom_memory_bytes: mem.dom_bytes,
-            renderer_memory_bytes: mem.renderer_bytes + mem.measurer_bytes,
-            engine_memory_bytes: mem.engine_bytes,
-            process_rss_bytes: mem.process_rss_bytes,
-            metrics,
-        }
-    }
-
-    /// Serializes [`Self::get_metrics_snapshot`] to JSON for JNI transport.
-    pub fn get_metrics_json(&self) -> String {
-        let snap = self.get_metrics_snapshot();
-        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
-    }
-
-    /// Opens a new tab loaded with `kestrel://start`, makes it active, and returns its tab ID.
-    pub fn new_tab(&self) -> u32 {
-        let mut st = self.state.lock();
-        let id = st.next_tab_id;
-        st.next_tab_id = st.next_tab_id.saturating_add(1);
-        let vp = st.viewport;
-        let tab = TabState::new_start(id, &self.engine, vp);
-        st.tabs.push(tab);
-        st.active_tab_id = id;
-        id
-    }
-
-    /// Switches the active tab to `tab_id`. Returns `false` if `tab_id` does not exist.
-    pub fn switch_tab(&self, tab_id: u32) -> bool {
-        let mut st = self.state.lock();
-        let vp = st.viewport;
-        let Some(pos) = st.tabs.iter().position(|t| t.id == tab_id) else {
-            return false;
-        };
-        st.active_tab_id = tab_id;
-        let tab = &mut st.tabs[pos];
-        if tab.page.viewport != vp {
-            tab.page.resize(vp);
-            tab.display_list_paint_ms = tab.page.metrics.paint_ms;
-            tab.clamp_scroll(vp);
-        }
-        true
-    }
-
-    /// Closes tab `tab_id`. If the last remaining tab is closed, automatically opens a fresh
-    /// `kestrel://start` tab so the browser session always maintains a valid active tab.
-    pub fn close_tab(&self, tab_id: u32) -> bool {
-        let mut st = self.state.lock();
-        let Some(pos) = st.tabs.iter().position(|t| t.id == tab_id) else {
-            return false;
-        };
-        let was_active = st.active_tab_id == tab_id;
-        st.tabs.remove(pos);
-
-        if st.tabs.is_empty() {
-            let new_id = st.next_tab_id;
-            st.next_tab_id = st.next_tab_id.saturating_add(1);
-            let vp = st.viewport;
-            let fresh = TabState::new_start(new_id, &self.engine, vp);
-            st.tabs.push(fresh);
-            st.active_tab_id = new_id;
-        } else if was_active {
-            let next_pos = pos.min(st.tabs.len() - 1);
-            let vp = st.viewport;
-            st.active_tab_id = st.tabs[next_pos].id;
-            let tab = &mut st.tabs[next_pos];
-            if tab.page.viewport != vp {
-                tab.page.resize(vp);
-                tab.display_list_paint_ms = tab.page.metrics.paint_ms;
-                tab.clamp_scroll(vp);
-            }
-        }
-        true
-    }
-
-    /// Returns lightweight summaries of all open tabs.
-    pub fn list_tabs(&self) -> Vec<TabSummary> {
-        let st = self.state.lock();
-        st.tabs
-            .iter()
-            .map(|t| TabSummary {
-                id: t.id,
-                title: t.title(),
-                url: t.final_url.clone(),
-                active: t.id == st.active_tab_id,
-                can_go_back: t.can_go_back(),
-                can_go_forward: t.can_go_forward(),
-            })
-            .collect()
-    }
-
-    /// Serializes all open tabs (including per-tab `blocked_requests`) as a JSON array.
-    pub fn list_tabs_json(&self) -> String {
-        let entries: Vec<TabEntryJson> = {
-            let st = self.state.lock();
-            st.tabs
-                .iter()
-                .map(|t| TabEntryJson {
-                    summary: TabSummary {
-                        id: t.id,
-                        title: t.title(),
-                        url: t.final_url.clone(),
-                        active: t.id == st.active_tab_id,
-                        can_go_back: t.can_go_back(),
-                        can_go_forward: t.can_go_forward(),
-                    },
-                    blocked_requests: t.blocked_requests,
-                })
-                .collect()
-        };
-        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
-    }
-
-    /// Toggles the pre-flight Ad & Tracker Shield on or off at runtime.
-    pub fn set_adblock_enabled(&self, enabled: bool) {
-        self.net.set_adblock_enabled(enabled);
-    }
-
-    /// Returns whether the Ad & Tracker Shield is currently enabled.
-    pub fn is_adblock_enabled(&self) -> bool {
-        self.net.is_adblock_enabled()
-    }
-
-    /// Returns document-space interactive hitboxes (`(rect, href)`) on the active tab.
-    pub fn active_link_hitboxes(&self) -> Vec<(kestrel_types::Rect, String)> {
-        let st = self.state.lock();
-        let tab = st.active_tab();
-        tab.page
-            .display_list
-            .commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                kestrel_types::DisplayCommand::LinkHitbox { rect, href, .. } => {
-                    Some((*rect, href.clone()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    // -------------------------------------------------------------------------
-    // Internal Navigation, Search, Subresource & Memory Helpers
-    // -------------------------------------------------------------------------
-
-    fn compute_memory_locked(&self, st: &SessionState) -> MemoryBreakdown {
-        MemoryBreakdown::compute(
-            st.total_dom_memory_bytes(),
-            st.renderer.estimated_memory_bytes(),
-            self.measurer.estimated_memory_bytes(),
-        )
-    }
-
-    fn make_tap_none_envelope(&self) -> TapEnvelope {
-        let st = self.state.lock();
-        let mem = self.compute_memory_locked(&st);
-        let tab = st.active_tab();
-        TapEnvelope {
-            tap: TapResult {
-                hit_link: None,
-                navigated: false,
-                navigation: None,
-            },
-            ok: true,
-            action: "none".to_string(),
-            title: tab.title(),
-            final_url: tab.final_url.clone(),
-            can_go_back: tab.can_go_back(),
-            can_go_forward: tab.can_go_forward(),
-            width: st.viewport.physical_width(),
-            height: st.viewport.physical_height(),
-            metrics: tab.effective_metrics(mem.reported_bytes),
-            error: None,
-        }
     }
 
     fn run_async<F>(&self, fut: F) -> F::Output
@@ -888,23 +517,79 @@ impl BrowserSession {
         F: Future + Send,
         F::Output: Send,
     {
+        let rt = self
+            .runtime
+            .as_ref()
+            .expect("LiteRuntime Tokio runtime must be alive");
         if RuntimeHandle::try_current().is_ok() {
-            // Avoid "Cannot start a runtime from within a runtime" when called inside async tests.
+            // Avoid nested `block_on` panic when called inside an async Rust test.
             std::thread::scope(|s| {
-                s.spawn(|| self.runtime.block_on(fut))
+                s.spawn(|| rt.block_on(fut))
                     .join()
-                    .expect("kestrel async bridge worker panicked")
+                    .expect("kestrel-lite async bridge thread panicked")
             })
         } else {
-            self.runtime.block_on(fut)
+            rt.block_on(fut)
         }
     }
 
-    fn load_omnibox_input(
+    fn estimated_memory_bytes(&self, shared_adblock_bytes: usize) -> usize {
+        let net_bytes = self
+            .net
+            .estimated_memory_bytes()
+            .saturating_sub(shared_adblock_bytes);
+        // `engine.estimated_memory_bytes()` already includes `measurer.estimated_memory_bytes()`.
+        let engine_bytes = self.engine.estimated_memory_bytes();
+        let renderer_bytes = self.renderer.estimated_memory_bytes();
+        let page_bytes = self
+            .active_page
+            .as_ref()
+            .map_or(0, LitePageState::estimated_memory_bytes);
+        std::mem::size_of::<Self>() + net_bytes + engine_bytes + renderer_bytes + page_bytes
+    }
+
+    fn trim_moderate(&mut self, hibernate_js: bool) {
+        self.net.trim_memory();
+        self.renderer.trim_memory();
+        self.measurer.trim_memory(false);
+        if let Some(ref mut st) = self.active_page {
+            st.page.trim_memory();
+            if hibernate_js {
+                st.page.hibernate_js();
+            }
+        }
+    }
+
+    fn hibernate_and_trim_aggressive(&mut self) {
+        if let Some(ref mut st) = self.active_page {
+            st.page.hibernate_js();
+            st.page.trim_memory();
+        }
+        self.renderer.trim_memory_aggressive();
+        self.measurer.trim_memory(true);
+        self.net.trim_memory();
+    }
+
+    fn ensure_start_page(&mut self, viewport: Viewport) {
+        if self.active_page.is_none() {
+            let mut page = self.engine.load_start_page(viewport);
+            page.url = START_PAGE_URL.to_string();
+            self.active_page = Some(LitePageState::new_from_page(
+                page,
+                START_PAGE_URL.to_string(),
+                200,
+            ));
+        }
+    }
+
+    fn load_input(
         &self,
         raw_input: &str,
         viewport: Viewport,
-        bypass_cache: bool,
+        search_endpoint: &str,
+        tab_count: usize,
+        idle_overhead_bytes: usize,
+        shared_adblock_bytes: usize,
     ) -> LoadedPageArtifact {
         let trimmed = raw_input.trim();
         if trimmed.is_empty() {
@@ -912,12 +597,19 @@ impl BrowserSession {
         }
 
         match classify_omnibox_input(trimmed) {
-            NavAction::LoadUrl(url) => self.load_url_artifact(&url, viewport, bypass_cache),
+            NavAction::LoadUrl(url) => self.load_url_artifact(
+                &url,
+                viewport,
+                search_endpoint,
+                tab_count,
+                idle_overhead_bytes,
+                shared_adblock_bytes,
+            ),
             NavAction::SearchQuery(query) => {
                 if query.trim().is_empty() {
                     self.load_start_page_artifact(viewport)
                 } else {
-                    self.load_search_artifact(&query, 1, viewport)
+                    self.load_search_artifact(&query, 1, viewport, search_endpoint)
                 }
             }
         }
@@ -927,7 +619,10 @@ impl BrowserSession {
         &self,
         url: &str,
         viewport: Viewport,
-        bypass_cache: bool,
+        search_endpoint: &str,
+        tab_count: usize,
+        idle_overhead_bytes: usize,
+        shared_adblock_bytes: usize,
     ) -> LoadedPageArtifact {
         let lower = url.trim().to_ascii_lowercase();
 
@@ -942,7 +637,13 @@ impl BrowserSession {
         }
 
         if lower == "kestrel://about" || lower == "kestrel://about/" {
-            return self.load_about_page_artifact(viewport);
+            return self.load_about_page_artifact(
+                viewport,
+                search_endpoint,
+                tab_count,
+                idle_overhead_bytes,
+                shared_adblock_bytes,
+            );
         }
 
         if lower.starts_with("kestrel://search") {
@@ -950,7 +651,7 @@ impl BrowserSession {
             if query.trim().is_empty() {
                 return self.load_start_page_artifact(viewport);
             }
-            return self.load_search_artifact(&query, page_num, viewport);
+            return self.load_search_artifact(&query, page_num, viewport, search_endpoint);
         }
 
         if lower == "about:blank" {
@@ -972,7 +673,8 @@ impl BrowserSession {
         }
 
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            return self.load_http_artifact(url, viewport, bypass_cache);
+            let (clean_url, _) = strip_tracking_params(url);
+            return self.load_http_artifact(&clean_url, viewport);
         }
 
         self.build_error_artifact(
@@ -997,17 +699,21 @@ impl BrowserSession {
         }
     }
 
-    fn load_about_page_artifact(&self, viewport: Viewport) -> LoadedPageArtifact {
-        let (tab_count, mem) = {
-            let st = self.state.lock();
-            (st.tabs.len(), self.compute_memory_locked(&st))
-        };
+    fn load_about_page_artifact(
+        &self,
+        viewport: Viewport,
+        search_endpoint: &str,
+        tab_count: usize,
+        idle_overhead_bytes: usize,
+        shared_adblock_bytes: usize,
+    ) -> LoadedPageArtifact {
         let ab_stats = self.net.adblock().stats();
         let cache_stats = self.net.cache().stats();
-
+        let lite_bytes = self.estimated_memory_bytes(shared_adblock_bytes);
+        let rss_bytes = crate::telemetry::process_rss_bytes().unwrap_or(0);
         let html = render_about_page_html(
             self.dark_mode,
-            &self.search_endpoint,
+            search_endpoint,
             viewport,
             tab_count,
             ab_stats.enabled,
@@ -1015,7 +721,9 @@ impl BrowserSession {
             ab_stats.estimated_bytes_saved,
             cache_stats.entry_count,
             cache_stats.total_bytes,
-            mem,
+            idle_overhead_bytes + lite_bytes,
+            lite_bytes,
+            rss_bytes,
         );
         let page = self
             .engine
@@ -1081,23 +789,12 @@ impl BrowserSession {
         }
     }
 
-    fn load_http_artifact(
-        &self,
-        url: &str,
-        viewport: Viewport,
-        bypass_cache: bool,
-    ) -> LoadedPageArtifact {
+    fn load_http_artifact(&self, url: &str, viewport: Viewport) -> LoadedPageArtifact {
         let net = self.net.clone();
         let req_url = url.to_string();
 
-        // Step 1: Fetch main document + concurrent CSS & image subresources.
-        let fetch_res = self.run_async(async move {
-            if bypass_cache {
-                fetch_bundle_bypass_cache(&net, &req_url).await
-            } else {
-                net.fetch_page_with_subresources(&req_url).await
-            }
-        });
+        let fetch_res: KestrelResult<PageBundle> =
+            self.run_async(async move { net.fetch_page_with_subresources(&req_url).await });
 
         let bundle = match fetch_res {
             Ok(b) => b,
@@ -1126,7 +823,6 @@ impl BrowserSession {
         let mut total_fetch_ms = bundle.total_fetch_ms;
         let mut blocked_requests = bundle.blocked_urls.len() as u32;
 
-        // Decode HTML (or cleanly wrap text/plain & application/json responses).
         let ct_lower = bundle.document.content_type.to_ascii_lowercase();
         let is_html = ct_lower.is_empty()
             || ct_lower.contains("text/html")
@@ -1138,12 +834,10 @@ impl BrowserSession {
             wrap_plaintext_html(&final_url, &body_txt)
         };
 
-        // Step 2: Parse HTML once into compact flat ArenaDom.
         let parse_start = Instant::now();
         let dom = ArenaDom::parse_html(&html_string);
         let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
 
-        // Step 3: Fetch external <script src="..."> subresources concurrently (enforcing AdBlock + CSP).
         let base_url = dom.effective_base_url(&final_url);
         let external_script_urls: Vec<String> = dom
             .extract_scripts()
@@ -1165,7 +859,6 @@ impl BrowserSession {
                     &page_url_for_scripts,
                     external_script_urls,
                     &csp_policies,
-                    bypass_cache,
                 )
                 .await
             });
@@ -1176,8 +869,8 @@ impl BrowserSession {
             Vec::new()
         };
 
-        // Step 4: Decode fetched images on CPU outside any mutex, downscaling to mobile width.
-        let max_img_width = viewport.physical_width().max(390);
+        let (eff_w, _) = self.renderer.effective_physical_size(viewport);
+        let max_img_width = eff_w.clamp(360, 720);
         let mut decoded_images: Vec<(String, Option<String>, ImageData)> =
             Vec::with_capacity(bundle.images.len());
         for sub in &bundle.images {
@@ -1199,7 +892,6 @@ impl BrowserSession {
             }
         }
 
-        // Step 5: Assemble external CSS stylesheets in document order and run Engine pipeline.
         let css_strings: Vec<String> = bundle
             .stylesheets
             .iter()
@@ -1231,15 +923,16 @@ impl BrowserSession {
         query: &str,
         page_num: u32,
         viewport: Viewport,
+        search_endpoint: &str,
     ) -> LoadedPageArtifact {
         let display_url = build_kestrel_search_display_url(query, page_num);
-        let endpoint = self.search_endpoint.trim().trim_end_matches('/');
+        let endpoint = search_endpoint.trim().trim_end_matches('/');
 
         if endpoint.is_empty() {
             return self.build_error_artifact(
                 &display_url,
                 503,
-                "Kestrel Search endpoint is not configured. Open Settings to set your Kestrel Search server URL (e.g., http://10.0.2.2:8080).".to_string(),
+                "Kestrel Search endpoint is not configured.".to_string(),
                 viewport,
             );
         }
@@ -1277,9 +970,7 @@ impl BrowserSession {
                 return self.build_error_artifact(
                     &display_url,
                     503,
-                    format!(
-                        "Kestrel Search server at {endpoint} is offline or unreachable ({err}). Start `kestrel-searchd` or update the Search Server endpoint in Settings."
-                    ),
+                    format!("Kestrel Search server at {endpoint} is unreachable ({err})."),
                     viewport,
                 );
             }
@@ -1303,9 +994,7 @@ impl BrowserSession {
                 return self.build_error_artifact(
                     &display_url,
                     502,
-                    format!(
-                        "Kestrel Search server at {endpoint} returned an invalid search response ({err})."
-                    ),
+                    format!("Invalid Kestrel Search JSON from {endpoint} ({err})."),
                     viewport,
                 );
             }
@@ -1346,270 +1035,1150 @@ impl BrowserSession {
         }
     }
 
-    fn commit_loaded_page(
-        &self,
-        target_tab_id: u32,
+    fn commit_artifact(
+        &mut self,
         mut artifact: LoadedPageArtifact,
+        viewport: Viewport,
         history_mode: HistoryMode,
+        shared_adblock_bytes: usize,
+        idle_overhead_bytes: usize,
     ) -> NavigationEnvelope {
-        let mut st = self.state.lock();
-
-        // Populate renderer's byte-capped LRU ImageCache with freshly decoded images.
         for (primary_key, alt_key, img) in artifact.decoded_images.drain(..) {
             if let Some(alt) = alt_key {
-                st.renderer.image_cache_mut().insert(alt, img.clone());
+                self.renderer.image_cache_mut().insert(alt, img.clone());
             }
-            st.renderer.image_cache_mut().insert(primary_key, img);
+            self.renderer.image_cache_mut().insert(primary_key, img);
         }
 
-        // Ensure page layout matches the latest viewport in case a resize happened mid-flight.
-        let vp = st.viewport;
-        if artifact.page.viewport != vp {
-            artifact.page.resize(vp);
+        if artifact.page.viewport != viewport {
+            artifact.page.resize(viewport);
         }
 
         let dl_paint_ms = artifact.page.metrics.paint_ms;
         let title = non_empty_title(&artifact.page.title, &artifact.final_url);
 
-        if let Some(tab) = st.tab_mut_by_id(target_tab_id) {
+        if let Some(ref mut prev) = self.active_page {
+            // Release outgoing Boa JS context before swapping pages so old JS memory drops immediately.
+            prev.page.hibernate_js();
             match history_mode {
                 HistoryMode::Push => {
-                    let cur_idx = tab.history_index;
-                    if let Some(cur) = tab.history.get_mut(cur_idx) {
-                        cur.scroll_x = tab.scroll_x;
-                        cur.scroll_y = tab.scroll_y;
+                    let cur_idx = prev.history_index;
+                    if let Some(cur) = prev.history.get_mut(cur_idx) {
+                        cur.scroll_x = prev.scroll_x;
+                        cur.scroll_y = prev.scroll_y;
                     }
-                    let same_as_current = tab
+                    let same_as_current = prev
                         .history
                         .get(cur_idx)
                         .is_some_and(|e| e.url == artifact.final_url);
                     if same_as_current {
-                        if let Some(cur) = tab.history.get_mut(cur_idx) {
+                        if let Some(cur) = prev.history.get_mut(cur_idx) {
                             cur.title = title.clone();
                         }
                     } else {
-                        tab.history.truncate(cur_idx + 1);
-                        tab.history.push(HistoryEntry {
+                        prev.history.truncate(cur_idx + 1);
+                        prev.history.push(HistoryEntry {
                             url: artifact.final_url.clone(),
                             title: title.clone(),
                             scroll_x: 0.0,
                             scroll_y: 0.0,
                         });
-                        tab.history_index = tab.history.len() - 1;
+                        prev.history_index = prev.history.len() - 1;
                     }
-                    tab.scroll_x = 0.0;
-                    tab.scroll_y = 0.0;
-                }
-                HistoryMode::ReplaceCurrent => {
-                    let cur_idx = tab.history_index;
-                    if let Some(cur) = tab.history.get_mut(cur_idx) {
-                        cur.url = artifact.final_url.clone();
-                        cur.title = title.clone();
-                    }
+                    prev.scroll_x = 0.0;
+                    prev.scroll_y = 0.0;
                 }
                 HistoryMode::RestoreAt {
                     index,
                     scroll_x,
                     scroll_y,
                 } => {
-                    if index < tab.history.len() {
-                        tab.history_index = index;
-                        tab.history[index].title = title.clone();
+                    if index < prev.history.len() {
+                        prev.history_index = index;
+                        prev.history[index].title = title.clone();
                     }
-                    tab.scroll_x = scroll_x;
-                    tab.scroll_y = scroll_y;
+                    prev.scroll_x = scroll_x;
+                    prev.scroll_y = scroll_y;
                 }
             }
-
-            tab.page = artifact.page;
-            tab.final_url = artifact.final_url.clone();
-            tab.status_code = artifact.status_code;
-            tab.blocked_requests = artifact.blocked_requests;
-            tab.display_list_paint_ms = dl_paint_ms;
-            tab.last_raster_ms = 0.0;
-            tab.last_error = artifact.error.clone();
-            tab.clamp_scroll(vp);
+            prev.page = artifact.page;
+            prev.final_url = artifact.final_url.clone();
+            prev.status_code = artifact.status_code;
+            prev.blocked_requests = artifact.blocked_requests;
+            prev.display_list_paint_ms = dl_paint_ms;
+            prev.last_raster_ms = 0.0;
+            prev.last_error = artifact.error.clone();
+            prev.clamp_scroll(viewport);
+        } else {
+            let mut st = LitePageState::new_from_page(
+                artifact.page,
+                artifact.final_url.clone(),
+                artifact.status_code,
+            );
+            st.blocked_requests = artifact.blocked_requests;
+            st.display_list_paint_ms = dl_paint_ms;
+            st.last_error = artifact.error.clone();
+            st.clamp_scroll(viewport);
+            self.active_page = Some(st);
         }
 
-        let mem = self.compute_memory_locked(&st);
-        let tab = st
-            .tabs
-            .iter()
-            .find(|t| t.id == target_tab_id)
-            .unwrap_or_else(|| st.active_tab());
-        let metrics = tab.effective_metrics(mem.reported_bytes);
+        let lite_bytes = self.estimated_memory_bytes(shared_adblock_bytes);
+        let total_rust = (idle_overhead_bytes + lite_bytes) as u64;
+        let (eff_w, eff_h) = self.renderer.effective_physical_size(viewport);
+        let st = self
+            .active_page
+            .as_ref()
+            .expect("active_page initialized above");
+        let metrics = st.effective_metrics(total_rust);
         let ok = artifact.error.is_none();
 
         NavigationEnvelope {
             navigation: NavigationResult {
-                final_url: tab.final_url.clone(),
-                title: tab.title(),
-                status_code: tab.status_code,
+                final_url: st.final_url.clone(),
+                title: st.title(),
+                status_code: st.status_code,
                 metrics,
                 error: artifact.error,
             },
             ok,
             action: artifact.action.to_string(),
-            can_go_back: tab.can_go_back(),
-            can_go_forward: tab.can_go_forward(),
-            width: vp.physical_width(),
-            height: vp.physical_height(),
+            can_go_back: st.can_go_back(),
+            can_go_forward: st.can_go_forward(),
+            width: eff_w,
+            height: eff_h,
         }
     }
 }
 
-// -----------------------------------------------------------------------------
-// Async Subresource Helpers
-// -----------------------------------------------------------------------------
-
-/// Fetches a page + stylesheets + images while bypassing the HTTP cache (used by `reload()`).
-async fn fetch_bundle_bypass_cache(net: &KestrelNetClient, url: &str) -> KestrelResult<PageBundle> {
-    let started = Instant::now();
-    let document = net
-        .fetch_with_options(
-            url,
-            RequestOptions {
-                resource_type: ResourceType::Document,
-                bypass_cache: true,
-                ..RequestOptions::default()
-            },
-        )
-        .await?;
-
-    let csp_policies = CspPolicy::parse_from_headers(&document.headers);
-    let mut stylesheets = Vec::new();
-    let mut images = Vec::new();
-    let mut blocked_urls = Vec::new();
-    let mut failed_urls = Vec::new();
-
-    let looks_html = document.content_type.is_empty()
-        || document
-            .content_type
-            .to_ascii_lowercase()
-            .contains("text/html")
-        || document
-            .content_type
-            .to_ascii_lowercase()
-            .contains("application/xhtml");
-
-    if looks_html && !document.body.is_empty() {
-        let html = String::from_utf8_lossy(&document.body);
-        let dom = ArenaDom::parse_html(&html);
-        let base_str = dom.effective_base_url(&document.final_url);
-        let base_parsed = Url::parse(&base_str).ok();
-
-        let max_total = net.config().max_subresources;
-        let mut refs: Vec<(String, ResourceType)> = Vec::new();
-        for href in dom.extract_stylesheets().external_links {
-            if refs.len() >= max_total {
-                break;
-            }
-            let resolved = resolve_url(&base_str, &href);
-            if resolved.starts_with("http://") || resolved.starts_with("https://") {
-                refs.push((resolved, ResourceType::Stylesheet));
+impl Drop for LiteRuntime {
+    fn drop(&mut self) {
+        self.hibernate_and_trim_aggressive();
+        if let Some(rt) = self.runtime.take() {
+            if RuntimeHandle::try_current().is_ok() {
+                // Safe non-blocking shutdown when dropped inside an async runtime context.
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(Duration::from_millis(100));
             }
         }
-        for img in dom.extract_images() {
-            if refs.len() >= max_total {
-                break;
-            }
-            if img.src.is_empty() {
-                continue;
-            }
-            let resolved = resolve_url(&base_str, &img.src);
-            if resolved.starts_with("http://") || resolved.starts_with("https://") {
-                refs.push((resolved, ResourceType::Image));
-            }
-        }
+    }
+}
 
-        let sem = Arc::new(Semaphore::new(
-            net.config().max_concurrent_subresources.max(1),
-        ));
-        let mut join_set = JoinSet::new();
+/// Thread-safe (`Send + Sync`), ultra-low-idle-RAM hybrid Android browser session.
+///
+/// - Idle startup footprint is **<150 KiB** (typically ~71 KiB): ONLY `AdBlockEngine`,
+///   `CosmeticFilterEngine`, `TabStore`, and empty `LocalHistoryStore`.
+/// - Hot-path WebView interception (`should_block_request` & `get_cosmetic_css`) executes
+///   directly on `Arc<AdBlockEngine>` / `Arc<CosmeticFilterEngine>` with **zero** contention
+///   against the optional Lite mutex.
+/// - Pure-Rust Ultra-Lite pipeline (`LiteRuntime`) is instantiated strictly on demand and
+///   freed back to `0` bytes via [`Self::lite_release`] or [`Self::trim_memory`].
+pub struct HybridBrowserSession {
+    adblock: Arc<AdBlockEngine>,
+    cosmetic: Arc<CosmeticFilterEngine>,
+    tabs: RwLock<TabStore>,
+    history: Mutex<LocalHistoryStore>,
+    search_endpoint: RwLock<String>,
+    cache_dir: Option<PathBuf>,
+    viewport: RwLock<Viewport>,
+    dark_mode: bool,
+    enable_js: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    lite: Mutex<Option<LiteRuntime>>,
+    lite_active_flag: AtomicBool,
+    last_lite_bytes: AtomicUsize,
+}
 
-        for (idx, (sub_url, rt)) in refs.into_iter().enumerate() {
-            if !csp_policies.is_empty() {
-                if let (Some(ref base_u), Ok(sub_u)) = (&base_parsed, Url::parse(&sub_url)) {
-                    if !csp_set_allows_resource(&csp_policies, base_u, &sub_u, rt) {
-                        blocked_urls.push((sub_url, "csp".to_string()));
-                        continue;
-                    }
-                }
-            }
-            let client = net.clone();
-            let page_final = document.final_url.clone();
-            let permit_sem = Arc::clone(&sem);
-            join_set.spawn(async move {
-                let _permit = permit_sem.acquire_owned().await.ok();
-                let res = client
-                    .fetch_with_options(
-                        &sub_url,
-                        RequestOptions {
-                            page_url: Some(page_final),
-                            resource_type: rt,
-                            bypass_cache: true,
-                            ..RequestOptions::default()
-                        },
-                    )
-                    .await;
-                (idx, sub_url, rt, res)
-            });
-        }
+/// Convenient alias preserving crate-level naming.
+pub type BrowserSession = HybridBrowserSession;
 
-        let mut css_ordered = Vec::new();
-        let mut img_ordered = Vec::new();
+impl HybridBrowserSession {
+    /// Creates a strictly lazy hybrid session matching Android JNI `nativeCreateSession`.
+    ///
+    /// Performs **zero** Tokio thread spawning, **zero** font/renderer allocation, and **zero**
+    /// disk I/O at creation time.
+    pub fn new(
+        width: u32,
+        height: u32,
+        dpr: f32,
+        search_endpoint: impl Into<String>,
+        cache_dir: impl Into<String>,
+    ) -> KestrelResult<Self> {
+        let raw_endpoint = search_endpoint.into();
+        let trimmed_endpoint = raw_endpoint.trim().trim_end_matches('/').to_string();
 
-        while let Some(joined) = join_set.join_next().await {
-            let Ok((idx, sub_url, rt, outcome)) = joined else {
-                continue;
+        let raw_cache = cache_dir.into();
+        let trimmed_cache = raw_cache.trim();
+        let cache_path = if trimmed_cache.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed_cache))
+        };
+
+        let clamped_dpr = if dpr.is_finite() && dpr > 0.0 {
+            dpr.clamp(0.5, MOBILE_MAX_SOFTWARE_DPR)
+        } else {
+            MOBILE_MAX_SOFTWARE_DPR
+        };
+
+        Self::with_config(SessionConfig {
+            viewport: Viewport::new(width.max(1), height.max(1), clamped_dpr),
+            search_endpoint: trimmed_endpoint,
+            cache_dir: cache_path,
+            ..SessionConfig::default()
+        })
+    }
+
+    /// Creates a hybrid session from an explicit [`SessionConfig`].
+    pub fn with_config(config: SessionConfig) -> KestrelResult<Self> {
+        let adblock = Arc::new(AdBlockEngine::new());
+        adblock.set_enabled(config.adblock_enabled);
+
+        let cosmetic = Arc::new(CosmeticFilterEngine::new());
+        cosmetic.set_enabled(config.adblock_enabled);
+
+        let history = LocalHistoryStore::new(config.cache_dir.as_deref());
+        let clamped_dpr = if config.viewport.dpr.is_finite() && config.viewport.dpr > 0.0 {
+            config.viewport.dpr.clamp(0.5, MOBILE_MAX_SOFTWARE_DPR)
+        } else {
+            MOBILE_MAX_SOFTWARE_DPR
+        };
+        let viewport = Viewport::new(
+            config.viewport.width.max(1),
+            config.viewport.height.max(1),
+            clamped_dpr,
+        );
+        let search_endpoint = config
+            .search_endpoint
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+
+        Ok(Self {
+            adblock,
+            cosmetic,
+            tabs: RwLock::new(TabStore::new()),
+            history: Mutex::new(history),
+            search_endpoint: RwLock::new(search_endpoint),
+            cache_dir: config.cache_dir,
+            viewport: RwLock::new(viewport),
+            dark_mode: config.dark_mode,
+            enable_js: config.enable_js,
+            connect_timeout: config.connect_timeout,
+            request_timeout: config.request_timeout,
+            lite: Mutex::new(None),
+            lite_active_flag: AtomicBool::new(false),
+            last_lite_bytes: AtomicUsize::new(0),
+        })
+    }
+
+    /// Returns a reference to the shared lock-free [`AdBlockEngine`].
+    #[inline]
+    pub fn adblock(&self) -> &Arc<AdBlockEngine> {
+        &self.adblock
+    }
+
+    /// Returns a reference to the shared lock-free [`CosmeticFilterEngine`].
+    #[inline]
+    pub fn cosmetic(&self) -> &Arc<CosmeticFilterEngine> {
+        &self.cosmetic
+    }
+
+    /// Returns `true` if the lazy Pure-Rust Ultra-Lite pipeline is currently instantiated.
+    #[inline]
+    pub fn is_lite_active(&self) -> bool {
+        self.lite_active_flag.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently configured Kestrel Search server endpoint.
+    pub fn search_endpoint(&self) -> String {
+        self.search_endpoint.read().clone()
+    }
+
+    /// Returns the current logical viewport.
+    pub fn viewport(&self) -> Viewport {
+        *self.viewport.read()
+    }
+
+    /// Returns the ID of the active tab.
+    pub fn active_tab_id(&self) -> u32 {
+        self.tabs.read().active_tab_id
+    }
+
+    // -------------------------------------------------------------------------
+    // Hot-Path WebView Shield & Cosmetic CSS (ZERO Lite Mutex Contention!)
+    // -------------------------------------------------------------------------
+
+    /// Evaluates whether a request should be blocked (`0` = allow, `>0` = category code).
+    ///
+    /// Executes directly on `Arc<AdBlockEngine>::check_url_fast` with zero heap allocations
+    /// and zero locks on `lite`, `tabs`, or `history`.
+    #[inline]
+    pub fn should_block_request(
+        &self,
+        url: &str,
+        page_url: Option<&str>,
+        resource_type: ResourceType,
+    ) -> i32 {
+        let page = page_url.filter(|s| !s.is_empty());
+        block_category_to_code(self.adblock.check_url_fast(url, page, resource_type))
+    }
+
+    /// Returns site-specific + generic cosmetic ad-hiding CSS for `url` (or `""` if disabled).
+    ///
+    /// Executes directly on `Arc<CosmeticFilterEngine>` with zero locks on `lite`, `tabs`,
+    /// or `history`.
+    #[inline]
+    pub fn get_cosmetic_css(&self, url: &str) -> String {
+        self.cosmetic.cosmetic_css_for_url(url)
+    }
+
+    /// Enables or disables both network adblocking and cosmetic CSS injection atomically.
+    #[inline]
+    pub fn set_adblock_enabled(&self, enabled: bool) {
+        self.adblock.set_enabled(enabled);
+        self.cosmetic.set_enabled(enabled);
+    }
+
+    /// Returns whether the Ad & Tracker Shield is currently enabled.
+    #[inline]
+    pub fn is_adblock_enabled(&self) -> bool {
+        self.adblock.is_enabled()
+    }
+
+    // -------------------------------------------------------------------------
+    // Omnibox Classification, Tracking Parameter Stripping & Global Search
+    // -------------------------------------------------------------------------
+
+    /// Resolves raw omnibox input into an internal page, tracking-stripped URL, or global
+    /// search engine URL (`kestrel`, `duckduckgo`, `brave`, `mojeek`, `startpage`, `google`).
+    pub fn resolve_omnibox(&self, raw_input: &str, search_provider: &str) -> OmniboxResolutionJson {
+        let trimmed = raw_input.trim();
+        if trimmed.is_empty() {
+            return OmniboxResolutionJson {
+                action: "internal".to_string(),
+                url: START_PAGE_URL.to_string(),
+                query: String::new(),
+                stripped_trackers: 0,
+                used_kestrel_search: false,
             };
-            match outcome {
-                Ok(response) => {
-                    let asset = kestrel_net::Subresource {
-                        url: sub_url,
-                        resource_type: rt,
-                        response,
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "kestrel://start"
+            || lower == "kestrel://start/"
+            || lower == "kestrel://home"
+            || lower == "kestrel://home/"
+            || lower == "kestrel://newtab"
+            || lower == "kestrel://newtab/"
+        {
+            return OmniboxResolutionJson {
+                action: "internal".to_string(),
+                url: START_PAGE_URL.to_string(),
+                query: String::new(),
+                stripped_trackers: 0,
+                used_kestrel_search: false,
+            };
+        }
+
+        if lower.starts_with("kestrel://") || lower == "about:blank" || lower.starts_with("about:")
+        {
+            return OmniboxResolutionJson {
+                action: "internal".to_string(),
+                url: if lower == "about:blank" {
+                    "about:blank".to_string()
+                } else {
+                    trimmed.to_string()
+                },
+                query: String::new(),
+                stripped_trackers: 0,
+                used_kestrel_search: false,
+            };
+        }
+
+        match classify_omnibox_input(trimmed) {
+            NavAction::LoadUrl(url) => {
+                let (cleaned, stripped) = strip_tracking_params(&url);
+                OmniboxResolutionJson {
+                    action: "url".to_string(),
+                    url: cleaned,
+                    query: String::new(),
+                    stripped_trackers: stripped,
+                    used_kestrel_search: false,
+                }
+            }
+            NavAction::SearchQuery(query) => {
+                if query.trim().is_empty() {
+                    return OmniboxResolutionJson {
+                        action: "internal".to_string(),
+                        url: START_PAGE_URL.to_string(),
+                        query: String::new(),
+                        stripped_trackers: 0,
+                        used_kestrel_search: false,
                     };
-                    match rt {
-                        ResourceType::Stylesheet => css_ordered.push((idx, asset)),
-                        ResourceType::Image => img_ordered.push((idx, asset)),
-                        _ => {}
-                    }
                 }
-                Err(KestrelError::BlockedByShield { url, rule }) => {
-                    blocked_urls.push((url, rule));
-                }
-                Err(err) => {
-                    failed_urls.push((sub_url, err.to_string()));
+                let endpoint = self.search_endpoint.read().clone();
+                let (url, used_kestrel) = build_global_search_url(&query, search_provider, &endpoint);
+                OmniboxResolutionJson {
+                    action: "search".to_string(),
+                    url,
+                    query,
+                    stripped_trackers: 0,
+                    used_kestrel_search: used_kestrel,
                 }
             }
         }
-
-        css_ordered.sort_by_key(|(idx, _)| *idx);
-        img_ordered.sort_by_key(|(idx, _)| *idx);
-        stylesheets = css_ordered.into_iter().map(|(_, a)| a).collect();
-        images = img_ordered.into_iter().map(|(_, a)| a).collect();
     }
 
-    Ok(PageBundle {
-        document,
-        stylesheets,
-        images,
-        blocked_urls,
-        failed_urls,
-        csp_policies,
-        total_fetch_ms: started.elapsed().as_secs_f64() * 1000.0,
-    })
+    /// Serializes [`Self::resolve_omnibox`] to JSON matching `KestrelModels.OmniboxResolution`.
+    pub fn resolve_omnibox_json(&self, raw_input: &str, search_provider: &str) -> String {
+        let res = self.resolve_omnibox(raw_input, search_provider);
+        serde_json::to_string(&res).unwrap_or_else(|_| {
+            r#"{"action":"internal","url":"kestrel://start","query":"","stripped_trackers":0,"used_kestrel_search":false}"#.to_string()
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Offline Local History & Autocomplete
+    // -------------------------------------------------------------------------
+
+    /// Records a visited URL + title in the bounded 2,000-entry offline history store.
+    pub fn record_visit(&self, url: &str, title: &str) {
+        self.history.lock().record_visit(url, title);
+    }
+
+    /// Searches local history with Turkish/Unicode-folded prefix & substring matching.
+    pub fn search_local(&self, query: &str, limit: usize) -> Vec<LocalHistorySuggestion> {
+        self.history.lock().search_local(query, limit)
+    }
+
+    /// Serializes [`Self::search_local`] as a JSON array matching `LocalSearchSuggestion.parseList`.
+    pub fn search_local_json(&self, query: &str, limit: usize) -> String {
+        let items = self.search_local(query, limit);
+        serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    // -------------------------------------------------------------------------
+    // Lightweight Tab Metadata Management (~1 KiB / tab)
+    // -------------------------------------------------------------------------
+
+    /// Creates a new tab metadata entry, makes it active, and returns its tab ID.
+    pub fn new_tab(&self, lite_mode: bool) -> u32 {
+        self.tabs.write().new_tab(lite_mode)
+    }
+
+    /// Switches the active tab ID. Returns `false` if `tab_id` does not exist.
+    pub fn switch_tab(&self, tab_id: u32) -> bool {
+        self.tabs.write().switch_tab(tab_id)
+    }
+
+    /// Closes a tab by ID (resetting the sole remaining tab in-place to `kestrel://start`).
+    pub fn close_tab(&self, tab_id: u32) -> bool {
+        self.tabs.write().close_tab(tab_id)
+    }
+
+    /// Updates (or upserts) metadata for `tab_id`.
+    pub fn set_tab_meta(&self, tab_id: u32, url: &str, title: &str, lite_mode: bool) {
+        self.tabs
+            .write()
+            .set_tab_meta(tab_id, url, title, lite_mode);
+    }
+
+    /// Returns all tab metadata entries matching `KestrelModels.TabInfo`.
+    pub fn list_tabs(&self) -> Vec<TabMetaJson> {
+        self.tabs.read().list_json_entries()
+    }
+
+    /// Serializes [`Self::list_tabs`] as a JSON array for `nativeListTabsJson`.
+    pub fn list_tabs_json(&self) -> String {
+        let entries = self.list_tabs();
+        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    // -------------------------------------------------------------------------
+    // Telemetry & OS Memory Trimming
+    // -------------------------------------------------------------------------
+
+    /// Computes exact non-double-counted Rust heap & process `VmRSS` breakdown.
+    pub fn memory_breakdown(&self) -> MemoryBreakdown {
+        let adblock_bytes = self.adblock.estimated_memory_bytes();
+        let cosmetic_bytes = self.cosmetic.estimated_memory_bytes();
+        let history_bytes = self.history.lock().estimated_memory_bytes();
+        let tabs_bytes = self.tabs.read().estimated_memory_bytes();
+        let lite_bytes = self.measure_lite_bytes_nonblocking(adblock_bytes);
+        MemoryBreakdown::compute(
+            adblock_bytes,
+            cosmetic_bytes,
+            history_bytes,
+            tabs_bytes,
+            lite_bytes,
+        )
+    }
+
+    /// Returns the total estimated Rust heap footprint in bytes across active subsystems.
+    pub fn estimated_rust_bytes(&self) -> usize {
+        self.memory_breakdown().rust_bytes as usize
+    }
+
+    /// Builds a hybrid telemetry snapshot matching `KestrelModels.TelemetrySnapshot` byte-for-byte.
+    pub fn get_telemetry(&self) -> TelemetrySnapshotJson {
+        let mem = self.memory_breakdown();
+        let ab_stats = self.adblock.stats();
+        let (active_tab_id, tab_count) = {
+            let tabs = self.tabs.read();
+            (tabs.active_tab_id, tabs.tabs.len())
+        };
+        let rss_kb = mem.process_rss_bytes / 1024;
+        TelemetrySnapshotJson {
+            rss_kb,
+            rss_mb: rss_kb as f64 / 1024.0,
+            rust_bytes: mem.rust_bytes,
+            blocked_total: ab_stats.blocked_count,
+            est_saved_kb: ab_stats.estimated_bytes_saved / 1024,
+            active_tab_id,
+            tab_count,
+            lite_active: self.is_lite_active(),
+            adblock_bytes: mem.adblock_bytes,
+            cosmetic_bytes: mem.cosmetic_bytes,
+            history_bytes: mem.history_bytes,
+            tabs_bytes: mem.tabs_bytes,
+            lite_bytes: mem.lite_bytes,
+            ad_block_enabled: ab_stats.enabled,
+        }
+    }
+
+    /// Serializes [`Self::get_telemetry`] for `nativeGetTelemetryJson`.
+    pub fn get_telemetry_json(&self) -> String {
+        let snap = self.get_telemetry();
+        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Handles Android `onTrimMemory(level)` / `onLowMemory()`.
+    ///
+    /// - `level >= 15` (`TRIM_MEMORY_RUNNING_CRITICAL`, `UI_HIDDEN = 20`, `BACKGROUND = 40+`):
+    ///   hibernates JS, trims caches aggressively, and **drops `Option<LiteRuntime>` back to
+    ///   `None`** (returning Lite RAM to `0` bytes immediately).
+    /// - `level < 15`: trims network caches, renderer caches, and DOM/layout spare capacity
+    ///   (and hibernates JS at `level >= 10`) while keeping the Lite page ready.
+    /// - Returns estimated Rust bytes freed (`i64 >= 0`).
+    pub fn trim_memory(&self, level: i32) -> i64 {
+        let before = self.estimated_rust_bytes();
+
+        {
+            let mut lite_guard = self.lite.lock();
+            if level >= TRIM_LEVEL_RUNNING_CRITICAL {
+                if let Some(mut lite) = lite_guard.take() {
+                    lite.hibernate_and_trim_aggressive();
+                    drop(lite);
+                }
+                self.lite_active_flag.store(false, Ordering::Release);
+                self.last_lite_bytes.store(0, Ordering::Release);
+            } else if let Some(ref mut lite) = *lite_guard {
+                lite.trim_moderate(level >= TRIM_LEVEL_RUNNING_LOW);
+                let ab_bytes = self.adblock.estimated_memory_bytes();
+                let cur_lite = lite.estimated_memory_bytes(ab_bytes);
+                self.last_lite_bytes.store(cur_lite, Ordering::Release);
+            }
+        }
+
+        self.history
+            .lock()
+            .trim_memory(level >= TRIM_LEVEL_BACKGROUND);
+        self.tabs.write().trim_memory();
+
+        let after = self.estimated_rust_bytes();
+        before.saturating_sub(after) as i64
+    }
+
+    // -------------------------------------------------------------------------
+    // Pure-Rust Ultra-Lite Mode (Strictly Lazy + Zero-Copy DirectByteBuffer)
+    // -------------------------------------------------------------------------
+
+    /// Navigates the pure-Rust Ultra-Lite pipeline (lazily instantiating `LiteRuntime` on first
+    /// call) and returns a [`NavigationEnvelope`].
+    pub fn lite_navigate(&self, input: &str) -> NavigationEnvelope {
+        let viewport = self.viewport();
+        let search_endpoint = self.search_endpoint();
+        let (tab_count, idle_overhead_bytes, adblock_bytes) = self.idle_accounting_snapshot();
+
+        let mut lite_guard = self.lite.lock();
+        let lite = match self.ensure_lite_locked(&mut lite_guard) {
+            Ok(rt) => rt,
+            Err(err) => {
+                return NavigationEnvelope::error_fallback(input, err.to_string());
+            }
+        };
+
+        let artifact = lite.load_input(
+            input,
+            viewport,
+            &search_endpoint,
+            tab_count,
+            idle_overhead_bytes,
+            adblock_bytes,
+        );
+        let env = lite.commit_artifact(
+            artifact,
+            viewport,
+            HistoryMode::Push,
+            adblock_bytes,
+            idle_overhead_bytes,
+        );
+        let cur_lite_bytes = lite.estimated_memory_bytes(adblock_bytes);
+        self.last_lite_bytes.store(cur_lite_bytes, Ordering::Release);
+        drop(lite_guard);
+
+        self.tabs.write().update_active_from_lite(
+            &env.navigation.final_url,
+            &env.navigation.title,
+            env.can_go_back,
+            env.can_go_forward,
+            env.navigation.metrics.blocked_requests,
+        );
+
+        env
+    }
+
+    /// Serializes [`Self::lite_navigate`] for `nativeLiteNavigate`.
+    pub fn lite_navigate_json(&self, input: &str) -> String {
+        let env = self.lite_navigate(input);
+        serde_json::to_string(&env).unwrap_or_else(|_| {
+            r#"{"ok":false,"action":"error","error":"JSON encode error"}"#.to_string()
+        })
+    }
+
+    /// Updates viewport dimensions + DPR (clamped to `MOBILE_MAX_SOFTWARE_DPR = 1.5`).
+    ///
+    /// Does **not** eagerly initialize `LiteRuntime` when Lite is inactive; only re-layouts
+    /// if a Lite page is already active.
+    pub fn lite_resize(&self, width: u32, height: u32, dpr: f32) {
+        let clamped_dpr = if dpr.is_finite() && dpr > 0.0 {
+            dpr.clamp(0.5, MOBILE_MAX_SOFTWARE_DPR)
+        } else {
+            MOBILE_MAX_SOFTWARE_DPR
+        };
+        let vp = Viewport::new(width.max(1), height.max(1), clamped_dpr);
+        *self.viewport.write() = vp;
+
+        if !self.is_lite_active() {
+            return;
+        }
+        let mut lite_guard = self.lite.lock();
+        if let Some(ref mut lite) = *lite_guard {
+            if let Some(ref mut st) = lite.active_page {
+                if st.page.viewport != vp {
+                    st.page.resize(vp);
+                    st.display_list_paint_ms = st.page.metrics.paint_ms;
+                    st.clamp_scroll(vp);
+                }
+            }
+            let ab_bytes = self.adblock.estimated_memory_bytes();
+            self.last_lite_bytes
+                .store(lite.estimated_memory_bytes(ab_bytes), Ordering::Release);
+        }
+    }
+
+    /// Scrolls the active Lite page by `(delta_x, delta_y)` CSS logical pixels with clamping.
+    pub fn lite_scroll(&self, delta_x: f32, delta_y: f32) {
+        if !self.is_lite_active() {
+            return;
+        }
+        let dx = if delta_x.is_finite() { delta_x } else { 0.0 };
+        let dy = if delta_y.is_finite() { delta_y } else { 0.0 };
+        let vp = self.viewport();
+        let mut lite_guard = self.lite.lock();
+        if let Some(ref mut lite) = *lite_guard {
+            if let Some(ref mut st) = lite.active_page {
+                st.scroll_x += dx;
+                st.scroll_y += dy;
+                st.clamp_scroll(vp);
+            }
+        }
+    }
+
+    /// Handles a tap gesture in Lite mode at viewport-space CSS coordinates `(x, y)`.
+    pub fn lite_tap(&self, x: f32, y: f32) -> TapEnvelope {
+        if !x.is_finite() || !y.is_finite() || !self.is_lite_active() {
+            return TapEnvelope::none_fallback();
+        }
+
+        let vp = self.viewport();
+        let search_endpoint = self.search_endpoint();
+        let (tab_count, idle_overhead_bytes, adblock_bytes) = self.idle_accounting_snapshot();
+
+        let mut lite_guard = self.lite.lock();
+        let Some(ref mut lite) = *lite_guard else {
+            return TapEnvelope::none_fallback();
+        };
+        let Some(ref mut st) = lite.active_page else {
+            return TapEnvelope::none_fallback();
+        };
+
+        let content_x = x + st.scroll_x;
+        let scroll_y = st.scroll_y;
+        let outcome = st.page.handle_tap(content_x, y, scroll_y);
+        if matches!(
+            outcome,
+            TapOutcome::JsHandled { relayout: true, .. }
+                | TapOutcome::Navigate { relayout: true, .. }
+        ) {
+            st.display_list_paint_ms = st.page.metrics.paint_ms;
+            st.clamp_scroll(vp);
+        }
+
+        match outcome {
+            TapOutcome::None => {
+                let (eff_w, eff_h) = lite.renderer.effective_physical_size(vp);
+                let lite_bytes = lite.estimated_memory_bytes(adblock_bytes);
+                let st = lite.active_page.as_ref().expect("active_page exists");
+                TapEnvelope {
+                    tap: TapResult {
+                        hit_link: None,
+                        navigated: false,
+                        navigation: None,
+                    },
+                    ok: true,
+                    action: "none".to_string(),
+                    title: st.title(),
+                    final_url: st.final_url.clone(),
+                    can_go_back: st.can_go_back(),
+                    can_go_forward: st.can_go_forward(),
+                    width: eff_w,
+                    height: eff_h,
+                    metrics: st.effective_metrics((idle_overhead_bytes + lite_bytes) as u64),
+                    error: None,
+                }
+            }
+            TapOutcome::JsHandled { .. } => {
+                let (eff_w, eff_h) = lite.renderer.effective_physical_size(vp);
+                let lite_bytes = lite.estimated_memory_bytes(adblock_bytes);
+                self.last_lite_bytes.store(lite_bytes, Ordering::Release);
+                let st = lite.active_page.as_ref().expect("active_page exists");
+                TapEnvelope {
+                    tap: TapResult {
+                        hit_link: None,
+                        navigated: false,
+                        navigation: None,
+                    },
+                    ok: true,
+                    action: "js".to_string(),
+                    title: st.title(),
+                    final_url: st.final_url.clone(),
+                    can_go_back: st.can_go_back(),
+                    can_go_forward: st.can_go_forward(),
+                    width: eff_w,
+                    height: eff_h,
+                    metrics: st.effective_metrics((idle_overhead_bytes + lite_bytes) as u64),
+                    error: None,
+                }
+            }
+            TapOutcome::Navigate { href, .. } => {
+                let artifact = lite.load_input(
+                    &href,
+                    vp,
+                    &search_endpoint,
+                    tab_count,
+                    idle_overhead_bytes,
+                    adblock_bytes,
+                );
+                let nav_env = lite.commit_artifact(
+                    artifact,
+                    vp,
+                    HistoryMode::Push,
+                    adblock_bytes,
+                    idle_overhead_bytes,
+                );
+                let cur_lite_bytes = lite.estimated_memory_bytes(adblock_bytes);
+                self.last_lite_bytes.store(cur_lite_bytes, Ordering::Release);
+                drop(lite_guard);
+
+                self.tabs.write().update_active_from_lite(
+                    &nav_env.navigation.final_url,
+                    &nav_env.navigation.title,
+                    nav_env.can_go_back,
+                    nav_env.can_go_forward,
+                    nav_env.navigation.metrics.blocked_requests,
+                );
+
+                TapEnvelope {
+                    tap: TapResult {
+                        hit_link: Some(href),
+                        navigated: true,
+                        navigation: Some(nav_env.navigation.clone()),
+                    },
+                    ok: nav_env.ok,
+                    action: "link".to_string(),
+                    title: nav_env.navigation.title,
+                    final_url: nav_env.navigation.final_url,
+                    can_go_back: nav_env.can_go_back,
+                    can_go_forward: nav_env.can_go_forward,
+                    width: nav_env.width,
+                    height: nav_env.height,
+                    metrics: nav_env.navigation.metrics,
+                    error: nav_env.navigation.error,
+                }
+            }
+        }
+    }
+
+    /// Serializes [`Self::lite_tap`] for `nativeLiteTap`.
+    pub fn lite_tap_json(&self, x: f32, y: f32) -> String {
+        let env = self.lite_tap(x, y);
+        serde_json::to_string(&env)
+            .unwrap_or_else(|_| r#"{"ok":true,"navigated":false,"action":"none"}"#.to_string())
+    }
+
+    /// Navigates backward in Lite mode's history stack. Returns `true` if navigated.
+    pub fn lite_back(&self) -> bool {
+        self.lite_step_history(-1)
+    }
+
+    /// Navigates forward in Lite mode's history stack. Returns `true` if navigated.
+    pub fn lite_forward(&self) -> bool {
+        self.lite_step_history(1)
+    }
+
+    /// Zero-copy direct-buffer rasterization directly into caller-owned `out_rgba` memory
+    /// (e.g., Android JNI `ByteBuffer.allocateDirect` slice).
+    ///
+    /// Allocates **zero** intermediate `Vec<u8>` or internal `Pixmap` buffers.
+    pub fn lite_render_into_slice(
+        &self,
+        out_rgba: &mut [u8],
+        buf_w: u32,
+        buf_h: u32,
+    ) -> LiteRenderResultJson {
+        if buf_w == 0 || buf_h == 0 {
+            return LiteRenderResultJson::error("Invalid direct buffer dimensions");
+        }
+        let Some(min_bytes) = (buf_w as usize)
+            .checked_mul(buf_h as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return LiteRenderResultJson::error("Direct buffer size overflow");
+        };
+        if out_rgba.len() < min_bytes {
+            return LiteRenderResultJson::error(format!(
+                "Direct buffer too small: got {} bytes, need at least {} bytes for {buf_w}x{buf_h}",
+                out_rgba.len(),
+                min_bytes
+            ));
+        }
+
+        let vp = self.viewport();
+        let (_, idle_overhead_bytes, adblock_bytes) = self.idle_accounting_snapshot();
+
+        let mut lite_guard = self.lite.lock();
+        let lite = match self.ensure_lite_locked(&mut lite_guard) {
+            Ok(rt) => rt,
+            Err(err) => return LiteRenderResultJson::error(err.to_string()),
+        };
+
+        // Compute a render viewport whose physical size is guaranteed <= (buf_w, buf_h).
+        let render_vp = fit_viewport_to_buffer(&lite.renderer, vp, buf_w, buf_h);
+
+        lite.ensure_start_page(render_vp);
+
+        let empty_store = ImageStore::new();
+        let LiteRuntime {
+            ref mut active_page,
+            ref mut renderer,
+            zoom,
+            ..
+        } = *lite;
+
+        let st = active_page.as_mut().expect("active_page initialized");
+        if st.page.viewport.width != render_vp.width || st.page.viewport.height != render_vp.height {
+            st.page.resize(render_vp);
+            st.display_list_paint_ms = st.page.metrics.paint_ms;
+            st.clamp_scroll(render_vp);
+        }
+
+        let (phys_w, phys_h) = match renderer.rasterize_into_slice(
+            &st.page.display_list,
+            &empty_store,
+            render_vp,
+            st.scroll_x,
+            st.scroll_y,
+            zoom,
+            out_rgba,
+        ) {
+            Ok(dims) => dims,
+            Err(err) => return LiteRenderResultJson::error(err.to_string()),
+        };
+
+        st.last_raster_ms = renderer.last_frame_stats().raster_ms;
+
+        let lite_bytes = lite.estimated_memory_bytes(adblock_bytes);
+        self.last_lite_bytes.store(lite_bytes, Ordering::Release);
+        let st = lite.active_page.as_ref().expect("active_page exists");
+        let metrics = st.effective_metrics((idle_overhead_bytes + lite_bytes) as u64);
+
+        LiteRenderResultJson {
+            ok: true,
+            width: phys_w,
+            height: phys_h,
+            metrics,
+            error: None,
+        }
+    }
+
+    /// Serializes [`Self::lite_render_into_slice`] for `nativeLiteRenderIntoBuffer`.
+    pub fn lite_render_into_slice_json(
+        &self,
+        out_rgba: &mut [u8],
+        buf_w: u32,
+        buf_h: u32,
+    ) -> String {
+        let res = self.lite_render_into_slice(out_rgba, buf_w, buf_h);
+        serde_json::to_string(&res).unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
+    }
+
+    /// Immediately hibernates Boa JS, aggressively trims renderer/net caches, and drops
+    /// `Option<LiteRuntime>` back to `None` (returning Lite RAM to **0 bytes**).
+    pub fn lite_release(&self) {
+        let mut lite_guard = self.lite.lock();
+        if let Some(mut lite) = lite_guard.take() {
+            lite.hibernate_and_trim_aggressive();
+            drop(lite);
+        }
+        self.lite_active_flag.store(false, Ordering::Release);
+        self.last_lite_bytes.store(0, Ordering::Release);
+    }
+
+    /// Returns document-space link hitboxes `(rect, href)` for the active Lite page (useful for tests).
+    pub fn lite_link_hitboxes(&self) -> Vec<(kestrel_types::Rect, String)> {
+        let lite_guard = self.lite.lock();
+        let Some(ref lite) = *lite_guard else {
+            return Vec::new();
+        };
+        let Some(ref st) = lite.active_page else {
+            return Vec::new();
+        };
+        st.page
+            .display_list
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                kestrel_types::DisplayCommand::LinkHitbox { rect, href, .. } => {
+                    Some((*rect, href.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Helpers
+    // -------------------------------------------------------------------------
+
+    fn ensure_lite_locked<'a>(
+        &self,
+        guard: &'a mut Option<LiteRuntime>,
+    ) -> KestrelResult<&'a mut LiteRuntime> {
+        if guard.is_none() {
+            let rt = LiteRuntime::new(
+                Arc::clone(&self.adblock),
+                self.cache_dir.clone(),
+                self.dark_mode,
+                self.enable_js,
+                self.connect_timeout,
+                self.request_timeout,
+            )?;
+            let ab_bytes = self.adblock.estimated_memory_bytes();
+            let lite_bytes = rt.estimated_memory_bytes(ab_bytes);
+            *guard = Some(rt);
+            self.lite_active_flag.store(true, Ordering::Release);
+            self.last_lite_bytes.store(lite_bytes, Ordering::Release);
+        }
+        Ok(guard.as_mut().expect("LiteRuntime just initialized"))
+    }
+
+    fn lite_step_history(&self, delta: isize) -> bool {
+        if !self.is_lite_active() {
+            return false;
+        }
+        let vp = self.viewport();
+        let search_endpoint = self.search_endpoint();
+        let (tab_count, idle_overhead_bytes, adblock_bytes) = self.idle_accounting_snapshot();
+
+        let mut lite_guard = self.lite.lock();
+        let Some(ref mut lite) = *lite_guard else {
+            return false;
+        };
+
+        let target = {
+            let Some(ref mut st) = lite.active_page else {
+                return false;
+            };
+            let target_idx = if delta < 0 {
+                if !st.can_go_back() {
+                    return false;
+                }
+                st.history_index - 1
+            } else {
+                if !st.can_go_forward() {
+                    return false;
+                }
+                st.history_index + 1
+            };
+            let cur_idx = st.history_index;
+            if let Some(cur) = st.history.get_mut(cur_idx) {
+                cur.scroll_x = st.scroll_x;
+                cur.scroll_y = st.scroll_y;
+            }
+            (target_idx, st.history[target_idx].clone())
+        };
+
+        let (target_idx, entry) = target;
+        let artifact = lite.load_input(
+            &entry.url,
+            vp,
+            &search_endpoint,
+            tab_count,
+            idle_overhead_bytes,
+            adblock_bytes,
+        );
+        let env = lite.commit_artifact(
+            artifact,
+            vp,
+            HistoryMode::RestoreAt {
+                index: target_idx,
+                scroll_x: entry.scroll_x,
+                scroll_y: entry.scroll_y,
+            },
+            adblock_bytes,
+            idle_overhead_bytes,
+        );
+        let cur_lite_bytes = lite.estimated_memory_bytes(adblock_bytes);
+        self.last_lite_bytes.store(cur_lite_bytes, Ordering::Release);
+        drop(lite_guard);
+
+        self.tabs.write().update_active_from_lite(
+            &env.navigation.final_url,
+            &env.navigation.title,
+            env.can_go_back,
+            env.can_go_forward,
+            env.navigation.metrics.blocked_requests,
+        );
+        true
+    }
+
+    fn idle_accounting_snapshot(&self) -> (usize, usize, usize) {
+        let ab = self.adblock.estimated_memory_bytes();
+        let cos = self.cosmetic.estimated_memory_bytes();
+        let hist = self.history.lock().estimated_memory_bytes();
+        let (tab_count, tabs_bytes) = {
+            let tabs = self.tabs.read();
+            (tabs.tabs.len(), tabs.estimated_memory_bytes())
+        };
+        (tab_count, ab + cos + hist + tabs_bytes, ab)
+    }
+
+    fn measure_lite_bytes_nonblocking(&self, shared_adblock_bytes: usize) -> usize {
+        if !self.is_lite_active() {
+            return 0;
+        }
+        if let Some(guard) = self.lite.try_lock() {
+            let bytes = guard
+                .as_ref()
+                .map_or(0, |rt| rt.estimated_memory_bytes(shared_adblock_bytes));
+            self.last_lite_bytes.store(bytes, Ordering::Release);
+            bytes
+        } else {
+            self.last_lite_bytes.load(Ordering::Acquire)
+        }
+    }
 }
 
-/// Concurrently fetches external `<script src="...">` URLs in document order, honoring
-/// AdBlock Shield and Content-Security-Policy, returning `(ordered_sources, blocked_count)`.
+// -----------------------------------------------------------------------------
+// Global Search Provider Routing & Viewport Fitting Helpers
+// -----------------------------------------------------------------------------
+
+fn build_global_search_url(query: &str, provider: &str, kestrel_endpoint: &str) -> (String, bool) {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "kestrel" => {
+            let ep = kestrel_endpoint.trim().trim_end_matches('/');
+            if ep.starts_with("http://") || ep.starts_with("https://") {
+                let base = format!("{ep}/search");
+                (append_query_param(&base, "q", query), true)
+            } else {
+                (append_query_param("https://duckduckgo.com/", "q", query), false)
+            }
+        }
+        "brave" => (
+            append_query_param("https://search.brave.com/search", "q", query),
+            false,
+        ),
+        "mojeek" => (
+            append_query_param("https://www.mojeek.com/search", "q", query),
+            false,
+        ),
+        "startpage" => (
+            append_query_param("https://www.startpage.com/do/search", "q", query),
+            false,
+        ),
+        "google" => (
+            append_query_param("https://www.google.com/search", "q", query),
+            false,
+        ),
+        // "duckduckgo" or any unknown/empty provider defaults to privacy-first DuckDuckGo.
+        _ => (
+            append_query_param("https://duckduckgo.com/", "q", query),
+            false,
+        ),
+    }
+}
+
+fn append_query_param(base: &str, key: &str, value: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(base) {
+        parsed.query_pairs_mut().append_pair(key, value);
+        parsed.into()
+    } else {
+        let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+        format!("{base}?{key}={encoded}")
+    }
+}
+
+/// Ensures `renderer.effective_physical_size(render_vp)` never exceeds `(buf_w, buf_h)`,
+/// preventing 1px floating-point rounding mismatches against Kotlin's `DirectByteBuffer`.
+fn fit_viewport_to_buffer(
+    renderer: &KestrelRenderer,
+    vp: Viewport,
+    buf_w: u32,
+    buf_h: u32,
+) -> Viewport {
+    let (phys_w, phys_h) = renderer.effective_physical_size(vp);
+    if phys_w <= buf_w && phys_h <= buf_h {
+        return vp;
+    }
+
+    let scale_w = (buf_w as f32) / (vp.width.max(1) as f32);
+    let scale_h = (buf_h as f32) / (vp.height.max(1) as f32);
+    let safe_dpr = scale_w.min(scale_h).clamp(0.5, MOBILE_MAX_SOFTWARE_DPR);
+    let mut candidate = Viewport::new(vp.width.max(1), vp.height.max(1), safe_dpr);
+    let (cw, ch) = renderer.effective_physical_size(candidate);
+    if cw <= buf_w && ch <= buf_h {
+        return candidate;
+    }
+
+    let eff = renderer.effective_dpr(safe_dpr);
+    let fit_w = ((buf_w as f32) / eff).floor().max(1.0) as u32;
+    let fit_h = ((buf_h as f32) / eff).floor().max(1.0) as u32;
+    candidate = Viewport::new(fit_w, fit_h, eff);
+    candidate
+}
+
+// -----------------------------------------------------------------------------
+// Async Subresource, URL & HTML Helpers (Lite Mode)
+// -----------------------------------------------------------------------------
+
 async fn fetch_external_scripts(
     net: &KestrelNetClient,
     page_url: &str,
     script_urls: Vec<String>,
     csp_policies: &[CspPolicy],
-    bypass_cache: bool,
 ) -> (Vec<String>, u32) {
     let slot_count = script_urls.len();
     let mut ordered = vec![String::new(); slot_count];
@@ -1643,7 +2212,7 @@ async fn fetch_external_scripts(
                     RequestOptions {
                         page_url: Some(page_ref),
                         resource_type: ResourceType::Script,
-                        bypass_cache,
+                        bypass_cache: false,
                         ..RequestOptions::default()
                     },
                 )
@@ -1669,10 +2238,6 @@ async fn fetch_external_scripts(
 
     (ordered, blocked_count)
 }
-
-// -----------------------------------------------------------------------------
-// URL, Template & Encoding Helpers
-// -----------------------------------------------------------------------------
 
 fn non_empty_title(raw: &str, fallback_url: &str) -> String {
     let trimmed = raw.trim();
@@ -1750,7 +2315,9 @@ fn render_about_page_html(
     bytes_saved: u64,
     cache_entries: usize,
     cache_bytes: usize,
-    mem: MemoryBreakdown,
+    rust_total_bytes: usize,
+    lite_bytes: usize,
+    rss_bytes: u64,
 ) -> String {
     let (bg, surface, border, text, muted, accent) = if dark_mode {
         ("#0b1120", "#111827", "#1f2937", "#f8fafc", "#94a3b8", "#60a5fa")
@@ -1759,14 +2326,11 @@ fn render_about_page_html(
     };
     let safe_endpoint = escape_html(search_endpoint);
     let shield_status = if adblock_enabled { "Active" } else { "Paused" };
-    let engine_mb = mem.engine_bytes as f64 / (1024.0 * 1024.0);
-    let dom_kb = mem.dom_bytes as f64 / 1024.0;
-    let render_mb = (mem.renderer_bytes + mem.measurer_bytes) as f64 / (1024.0 * 1024.0);
-    let rss_mb = mem.process_rss_bytes as f64 / (1024.0 * 1024.0);
+    let rust_kb = rust_total_bytes as f64 / 1024.0;
+    let lite_kb = lite_bytes as f64 / 1024.0;
+    let rss_mb = rss_bytes as f64 / (1024.0 * 1024.0);
     let saved_kb = bytes_saved as f64 / 1024.0;
     let cache_kb = cache_bytes as f64 / 1024.0;
-    let phys_w = viewport.physical_width();
-    let phys_h = viewport.physical_height();
 
     format!(
         r#"<!DOCTYPE html>
@@ -1787,15 +2351,14 @@ a.btn {{ display: inline-block; margin-top: 8px; padding: 8px 14px; background: 
 </head>
 <body>
   <section class="card">
-    <h1>Kestrel Mobile Browser</h1>
-    <p>100% Pure-Rust Zero-WebView Engine (v{ver})</p>
-    <p>Stack: html5ever · cssparser · taffy · boa_engine · tiny-skia · fontdue · reqwest/rustls · redb</p>
+    <h1>Kestrel Hybrid Browser</h1>
+    <p>Ultra-Low-RAM Rust Shield + Lazy Zero-Copy Lite Engine (v{ver})</p>
   </section>
   <section class="card">
     <h2>LIVE TELEMETRY</h2>
-    <p>Viewport: <span class="val">{w}x{h} CSS @ {dpr:.2}x ({phys_w}x{phys_h} px)</span></p>
+    <p>Viewport: <span class="val">{w}x{h} CSS @ {dpr:.2}x</span></p>
     <p>Open Tabs: <span class="val">{tab_count}</span></p>
-    <p>Engine RAM: <span class="val">{engine_mb:.2} MiB</span> (DOM {dom_kb:.1} KiB · Render {render_mb:.2} MiB)</p>
+    <p>Rust Heap: <span class="val">{rust_kb:.1} KiB</span> (Lite pipeline {lite_kb:.1} KiB)</p>
     <p>Process VmRSS: <span class="val">{rss_mb:.2} MiB</span></p>
     <p>Ad &amp; Tracker Shield: <span class="val">{shield_status}</span> ({blocked_total} blocked · {saved_kb:.1} KiB saved)</p>
     <p>HTTP Cache: <span class="val">{cache_entries} entries</span> ({cache_kb:.1} KiB)</p>
@@ -1857,7 +2420,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             b'/' | b'_' => 63,
             _ => return None,
         };
-        buf = (buf << 6) | (val as u32);
+        buf = (buf << 6) | u32::from(val);
         bits += 6;
         if bits >= 8 {
             bits -= 8;

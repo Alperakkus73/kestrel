@@ -781,3 +781,53 @@ async fn client_fetch_page_with_subresources_concurrent_adblock_and_csp() {
     assert_eq!(capped.stylesheets.len(), 2);
     assert_eq!(capped.images.len(), 0);
 }
+
+#[tokio::test]
+async fn client_mobile_low_ram_lazy_doh_and_trim_memory_evicts_http_and_doh_caches() {
+    let (base, counters) = spawn_test_server().await;
+
+    let cfg = NetClientConfig::mobile_low_ram()
+        .with_doh(DohProvider::Custom(format!("{base}/dns-json")));
+    assert_eq!(cfg.cache_max_bytes, 4 * 1024 * 1024);
+    assert_eq!(cfg.max_response_bytes, 2 * 1024 * 1024);
+    assert_eq!(cfg.pool_max_idle_per_host, 2);
+    assert_eq!(cfg.pool_idle_timeout, Duration::from_secs(15));
+
+    let client = KestrelNetClient::new(cfg).unwrap();
+    // DoH must remain strictly lazy until first use.
+    assert!(!client.is_doh_initialized());
+
+    // Fetch a cacheable document into the in-memory LRU cache.
+    let r1 = client.fetch_document(&format!("{base}/cached")).await.unwrap();
+    assert!(!r1.from_cache);
+    assert_eq!(client.cache().stats().entry_count, 1);
+    assert!(!client.is_doh_initialized());
+
+    // Verify cache hit works before trim.
+    let r2 = client.fetch_document(&format!("{base}/cached")).await.unwrap();
+    assert!(r2.from_cache);
+    assert_eq!(counters.cached_hits.load(Ordering::SeqCst), 1);
+
+    // Lazily initialize DoH on first access and populate its DNS cache.
+    let doh = client.doh().expect("DoH configured");
+    assert!(client.is_doh_initialized());
+    let ips = doh.resolve("lazy-test.kestrel.example").await.unwrap();
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    assert_eq!(doh.cached_len(), 1);
+
+    let mem_before_trim = client.estimated_memory_bytes();
+    assert!(mem_before_trim > 0);
+
+    // Android `onTrimMemory` -> evicts in-memory HTTP cache & DoH cache immediately!
+    client.trim_memory();
+    assert_eq!(client.cache().stats().entry_count, 0);
+    assert_eq!(client.cache().stats().total_bytes, 0);
+    assert_eq!(doh.cached_len(), 0);
+    assert!(client.estimated_memory_bytes() < mem_before_trim);
+
+    // Subsequent fetch hits origin again because in-memory cache was evicted.
+    let r3 = client.fetch_document(&format!("{base}/cached")).await.unwrap();
+    assert!(!r3.from_cache);
+    assert_eq!(counters.cached_hits.load(Ordering::SeqCst), 2);
+}
+

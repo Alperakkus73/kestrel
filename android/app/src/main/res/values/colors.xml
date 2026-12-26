@@ -1,31 +1,55 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="kestrel_primary">#1E40AF</color>
-    <color name="kestrel_on_primary">#FFFFFF</color>
-    <color name="kestrel_primary_container">#DBEAFE</color>
-    <color name="kestrel_on_primary_container">#0F1E5C</color>
+    <color name="kestrel_primary">#38BDF8</color>
+    <color name="kestrel_on_primary">#082F49</color>
+    <color name="kestrel_primary_container">#0C4A6E</color>
+    <color name="kestrel_on_primary_container">#E0F2FE</color>
 
-    <color name="kestrel_secondary">#0284C7</color>
-    <color name="kestrel_on_secondary">#FFFFFF</color>
+    <color name="kestrel_secondary">#34D399</color>
+    <color name="kestrel_on_secondary">#064E3B</color>
 
-    <color name="kestrel_surface">#F8FAFC</color>
-    <color name="kestrel_surface_bar">#FFFFFF</color>
-    <color name="kestrel_surface_omnibox">#EEF2F6</color>
-    <color name="kestrel_on_surface">#0F172A</color>
-    <color name="kestrel_on_surface_variant">#475569</color>
-    <color name="kestrel_outline">#CBD5E1</color>
+    <color name="kestrel_surface">#0B1120</color>
+    <color name="kestrel_surface_bar">#111827</color>
+    <color name="kestrel_surface_omnibox">#1E293B</color>
+    <color name="kestrel_on_surface">#F1F5F9</color>
+    <color name="kestrel_on_surface_variant">#94A3B8</color>
+    <color name="kestrel_outline">#293548</color>
 
-    <color name="kestrel_shield_active">#059669</color>
-    <color name="kestrel_shield_active_bg">#D1FAE5</color>
-    <color name="kestrel_shield_inactive">#64748B</color>
-    <color name="kestrel_shield_inactive_bg">#E2E8F0</color>
+    <color name="kestrel_start_bg">#0B1120</color>
+    <color name="kestrel_start_card">#131D33</color>
+    <color name="kestrel_start_card_stroke">#24324A</color>
+    <color name="kestrel_start_badge_bg">#112034</color>
 
-    <color name="kestrel_hud_bg">#E60F172A</color>
+    <color name="kestrel_shield_active">#34D399</color>
+    <color name="kestrel_shield_active_bg">#064E3B</color>
+    <color name="kestrel_shield_inactive">#94A3B8</color>
+    <color name="kestrel_shield_inactive_bg">#1E293B</color>
+
+    <color name="kestrel_mode_web_bg">#0C3B5E</color>
+    <color name="kestrel_mode_web_fg">#38BDF8</color>
+    <color name="kestrel_mode_lite_bg">#451A03</color>
+    <color name="kestrel_mode_lite_fg">#FBBF24</color>
+
+    <color name="kestrel_desktop_bg">#312E81</color>
+    <color name="kestrel_desktop_fg">#A5B4FC</color>
+
+    <color name="kestrel_hibernated_bg">#1E293B</color>
+    <color name="kestrel_hibernated_fg">#94A3B8</color>
+
+    <color name="kestrel_hud_bg">#EB020617</color>
     <color name="kestrel_hud_text">#F8FAFC</color>
     <color name="kestrel_hud_accent">#38BDF8</color>
     <color name="kestrel_hud_good">#34D399</color>
     <color name="kestrel_hud_warn">#FBBF24</color>
 
     <color name="kestrel_launcher_bg">#0F172A</color>
-    <color name="kestrel_canvas_bg">#FFFFFF</color>
+    <color name="kestrel_canvas_bg">#0F172A</color>
+
+    <!-- Quick-launch brand dot accents -->
+    <color name="brand_youtube">#EF4444</color>
+    <color name="brand_reddit">#F97316</color>
+    <color name="brand_wikipedia">#CBD5E1</color>
+    <color name="brand_github">#A78BFA</color>
+    <color name="brand_x">#38BDF8</color>
+    <color name="brand_bbc">#FB7185</color>
 </resources>

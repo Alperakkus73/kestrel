@@ -16,13 +16,16 @@ use kestrel_types::{
     KestrelResult, PageMetrics, Rect, RenderedFrame, Viewport,
 };
 use tiny_skia::{
-    Color as SkiaColor, FillRule, Mask, Paint, Path as SkiaPath, PathBuilder, Pixmap,
+    Color as SkiaColor, FillRule, Mask, Paint, Path as SkiaPath, PathBuilder, Pixmap, PixmapMut,
     Rect as SkiaRect, Stroke, Transform,
 };
 
-use crate::font::{CachedGlyph, FontEngine, FontStyle, DEFAULT_GLYPH_CACHE_CAPACITY};
+use crate::font::{
+    CachedGlyph, FontEngine, FontStyle, DEFAULT_GLYPH_CACHE_CAPACITY, MOBILE_GLYPH_CACHE_CAPACITY,
+};
 use crate::image_cache::{
     unpremultiply_rgba_in_place, ImageCache, DEFAULT_IMAGE_CACHE_MAX_BYTES,
+    MOBILE_IMAGE_CACHE_MAX_BYTES,
 };
 
 /// Cubic Bezier constant for a quarter-circle arc: `4 * (sqrt(2) - 1) / 3`.
@@ -31,6 +34,10 @@ const KAPPA: f32 = 0.552_284_8;
 /// Safety cap on physical framebuffer dimensions (prevents OOM on bogus viewports).
 const MAX_FRAMEBUFFER_DIM: u32 = 8_192;
 const MAX_FRAMEBUFFER_PIXELS: u64 = 33_554_432; // 128 MiB RGBA max
+
+/// Low-RAM mobile software rasterizer DPR cap (`1.5x`).
+/// Cuts software framebuffer RAM by 4x on 3x phones and >7x on 4x phones.
+pub const MOBILE_MAX_SOFTWARE_DPR: f32 = 1.5;
 
 /// Scaling filter used when blitting `DisplayCommand::DrawImage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,6 +59,27 @@ pub struct RendererConfig {
     pub image_cache_max_bytes: usize,
     /// Resampling filter used for scaled `DrawImage` blits.
     pub image_filter: ImageFilterMode,
+    /// Maximum effective DPR used by the software rasterizer (`4.0` = uncapped default;
+    /// `1.5` in [`Self::mobile_low_ram`] to slash framebuffer RAM on 3x/4x phones).
+    pub max_software_dpr: f32,
+    /// When `true`, initializes [`FontEngine`] strictly lazily (`FontEngine::new_lazy`) so
+    /// 0 bytes of font files are loaded until the first text measurement or draw call.
+    pub lazy_fonts: bool,
+}
+
+impl RendererConfig {
+    /// Mobile low-RAM preset: 8 MiB image cache, 1024-entry glyph cache, `1.5x` max
+    /// software rasterizer DPR, and strictly lazy font loading (0 bytes at idle!).
+    pub fn mobile_low_ram() -> Self {
+        Self {
+            overscan: 32.0,
+            glyph_cache_capacity: MOBILE_GLYPH_CACHE_CAPACITY,
+            image_cache_max_bytes: MOBILE_IMAGE_CACHE_MAX_BYTES,
+            image_filter: ImageFilterMode::Bilinear,
+            max_software_dpr: MOBILE_MAX_SOFTWARE_DPR,
+            lazy_fonts: true,
+        }
+    }
 }
 
 impl Default for RendererConfig {
@@ -61,6 +89,8 @@ impl Default for RendererConfig {
             glyph_cache_capacity: DEFAULT_GLYPH_CACHE_CAPACITY,
             image_cache_max_bytes: DEFAULT_IMAGE_CACHE_MAX_BYTES,
             image_filter: ImageFilterMode::Bilinear,
+            max_software_dpr: 4.0,
+            lazy_fonts: false,
         }
     }
 }
@@ -154,15 +184,27 @@ pub struct KestrelRenderer {
 }
 
 impl KestrelRenderer {
-    /// Creates a new `KestrelRenderer` with default mobile-optimized configuration.
+    /// Creates a new `KestrelRenderer` with default configuration.
     pub fn new() -> Self {
         Self::with_config(RendererConfig::default())
     }
 
+    /// Creates a new `KestrelRenderer` using the ultra-lean [`RendererConfig::mobile_low_ram`]
+    /// preset (strictly lazy 0-byte fonts, 8 MiB image cache, 1024-entry glyph cache, `1.5x`
+    /// max software DPR, no eager Pixmap or Mask).
+    pub fn new_mobile_low_ram() -> Self {
+        Self::with_config(RendererConfig::mobile_low_ram())
+    }
+
     /// Creates a new `KestrelRenderer` with explicit [`RendererConfig`].
     pub fn with_config(config: RendererConfig) -> Self {
+        let font_engine = if config.lazy_fonts {
+            FontEngine::new_lazy(config.glyph_cache_capacity)
+        } else {
+            FontEngine::with_cache_capacity(config.glyph_cache_capacity)
+        };
         Self {
-            font_engine: FontEngine::with_cache_capacity(config.glyph_cache_capacity),
+            font_engine,
             image_cache: ImageCache::new(config.image_cache_max_bytes),
             config,
             pixmap: None,
@@ -208,6 +250,42 @@ impl KestrelRenderer {
     }
 
     #[inline]
+    pub fn set_max_software_dpr(&mut self, max_dpr: f32) {
+        self.config.max_software_dpr = if max_dpr.is_finite() && max_dpr > 0.0 {
+            max_dpr.clamp(0.5, 4.0)
+        } else {
+            4.0
+        };
+    }
+
+    /// Computes the effective software DPR after applying `config.max_software_dpr`.
+    #[inline]
+    pub fn effective_dpr(&self, viewport_dpr: f32) -> f32 {
+        let dpr_cap =
+            if self.config.max_software_dpr.is_finite() && self.config.max_software_dpr > 0.0 {
+                self.config.max_software_dpr.clamp(0.5, 4.0)
+            } else {
+                4.0
+            };
+        let raw_dpr = if viewport_dpr.is_finite() && viewport_dpr > 0.0 {
+            viewport_dpr.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        raw_dpr.min(dpr_cap)
+    }
+
+    /// Computes the physical framebuffer `(width, height)` produced for `viewport`
+    /// after applying `config.max_software_dpr`.
+    #[inline]
+    pub fn effective_physical_size(&self, viewport: Viewport) -> (u32, u32) {
+        let eff_dpr = self.effective_dpr(viewport.dpr);
+        let phys_w = ((viewport.width as f32) * eff_dpr).round().max(1.0) as u32;
+        let phys_h = ((viewport.height as f32) * eff_dpr).round().max(1.0) as u32;
+        (phys_w, phys_h)
+    }
+
+    #[inline]
     pub fn font_engine(&self) -> &FontEngine {
         &self.font_engine
     }
@@ -234,13 +312,25 @@ impl KestrelRenderer {
         fb + mask + self.font_engine.estimated_memory_bytes() + self.image_cache.current_bytes()
     }
 
-    /// Releases cached framebuffer and clip mask allocations (e.g., when app backgrounds on Android).
+    /// Releases reusable framebuffer (`Pixmap`), clip `Mask`, `ImageCache`, glyph cache, and
+    /// secondary/fallback fonts while keeping the primary regular font warm for fast resume.
     pub fn trim_memory(&mut self) {
         self.pixmap = None;
         self.clip_mask = None;
         self.clip_mask_rect = None;
-        self.font_engine.clear_cache();
         self.image_cache.clear();
+        self.font_engine.trim_memory(true);
+    }
+
+    /// Aggressively releases ALL renderer caches (`Pixmap`, `Mask`, `ImageCache`, glyph cache,
+    /// AND all disk-backed fonts including the primary face), dropping resident renderer RAM
+    /// back to ~0 bytes. Subsequent renders transparently reload needed fonts on demand.
+    pub fn trim_memory_aggressive(&mut self) {
+        self.pixmap = None;
+        self.clip_mask = None;
+        self.clip_mask_rect = None;
+        self.image_cache.clear();
+        self.font_engine.release_all_disk_fonts();
     }
 
     /// Rasterizes a [`DisplayList`] into a full [`RenderedFrame`] with explicit `viewport`,
@@ -285,6 +375,68 @@ impl KestrelRenderer {
         })
     }
 
+    /// Zero-copy direct-buffer rasterization: renders directly into the caller-provided
+    /// `out_rgba` slice (e.g. an Android JNI `ByteBuffer.allocateDirect` slice) as straight
+    /// RGBA8888 pixels with **ZERO intermediate output `Vec<u8>` allocation** and **ZERO
+    /// internal `Pixmap` allocation**.
+    ///
+    /// Respects `config.max_software_dpr` and returns the rendered `(physical_width, physical_height)`.
+    /// The first `physical_width * physical_height * 4` bytes of `out_rgba` contain the frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_into_slice(
+        &mut self,
+        display_list: &DisplayList,
+        images: &ImageStore,
+        viewport: Viewport,
+        scroll_x: f32,
+        scroll_y: f32,
+        zoom: f32,
+        out_rgba: &mut [u8],
+    ) -> KestrelResult<(u32, u32)> {
+        let start = Instant::now();
+        let eff_dpr = self.effective_dpr(viewport.dpr);
+        let (phys_w, phys_h) = self.effective_physical_size(viewport);
+        validate_framebuffer_dims(phys_w, phys_h)?;
+
+        let needed = (phys_w as usize)
+            .checked_mul(phys_h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| KestrelError::Render("framebuffer byte length overflow".into()))?;
+        if out_rgba.len() < needed {
+            return Err(KestrelError::Render(format!(
+                "output RGBA slice too small: got {} bytes, need {} bytes for {phys_w}x{phys_h}",
+                out_rgba.len(),
+                needed
+            )));
+        }
+
+        let target_slice = &mut out_rgba[..needed];
+        let mut pm = PixmapMut::from_bytes(target_slice, phys_w, phys_h).ok_or_else(|| {
+            KestrelError::Render(format!(
+                "failed to bind {phys_w}x{phys_h} PixmapMut to caller slice"
+            ))
+        })?;
+
+        self.rasterize_into_pixmap_mut(
+            &mut pm,
+            display_list,
+            images,
+            viewport,
+            eff_dpr,
+            scroll_x,
+            scroll_y,
+            zoom,
+            start,
+        );
+
+        // Convert premultiplied pixels to straight RGBA8888 in-place when background has alpha < 255.
+        if display_list.background.a < 255 {
+            unpremultiply_rgba_in_place(target_slice);
+        }
+
+        Ok((phys_w, phys_h))
+    }
+
     /// Rasterizes a [`DisplayList`] into a straight RGBA8888 pixel buffer with explicit
     /// viewport, scroll offsets, and pinch-to-zoom scale factor.
     pub fn rasterize_rgba_with_zoom(
@@ -297,33 +449,9 @@ impl KestrelRenderer {
         zoom: f32,
     ) -> KestrelResult<Vec<u8>> {
         let start = Instant::now();
-        let phys_w = viewport.physical_width();
-        let phys_h = viewport.physical_height();
-
-        if phys_w == 0
-            || phys_h == 0
-            || phys_w > MAX_FRAMEBUFFER_DIM
-            || phys_h > MAX_FRAMEBUFFER_DIM
-            || (phys_w as u64) * (phys_h as u64) > MAX_FRAMEBUFFER_PIXELS
-        {
-            return Err(KestrelError::Render(format!(
-                "invalid framebuffer dimensions: {phys_w}x{phys_h}"
-            )));
-        }
-
-        let eff_zoom = if zoom.is_finite() && zoom > 0.0 {
-            zoom.clamp(0.25, 8.0)
-        } else {
-            1.0
-        };
-        let eff_dpr = if viewport.dpr.is_finite() && viewport.dpr > 0.0 {
-            viewport.dpr.clamp(0.5, 4.0)
-        } else {
-            1.0
-        };
-        let scale = eff_dpr * eff_zoom;
-        let scroll_x = if scroll_x.is_finite() { scroll_x } else { 0.0 };
-        let scroll_y = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        let eff_dpr = self.effective_dpr(viewport.dpr);
+        let (phys_w, phys_h) = self.effective_physical_size(viewport);
+        validate_framebuffer_dims(phys_w, phys_h)?;
 
         // Reuse existing Pixmap when framebuffer size is unchanged across scroll frames.
         let needs_alloc = match self.pixmap.as_ref() {
@@ -339,12 +467,62 @@ impl KestrelRenderer {
             self.clip_mask_rect = None;
         }
 
+        let mut pixmap = self.pixmap.take().expect("pixmap allocated above");
+        {
+            let mut pm = pixmap.as_mut();
+            self.rasterize_into_pixmap_mut(
+                &mut pm,
+                display_list,
+                images,
+                viewport,
+                eff_dpr,
+                scroll_x,
+                scroll_y,
+                zoom,
+                start,
+            );
+        }
+
+        // Convert premultiplied Pixmap buffer to straight RGBA8888.
+        // Fast path: when page background is opaque (a == 255), Porter-Duff SrcOver guarantees
+        // every pixel remains a == 255, so premultiplied and straight RGBA8888 are identical!
+        let mut rgba = pixmap.data().to_vec();
+        self.pixmap = Some(pixmap);
+        if display_list.background.a < 255 {
+            unpremultiply_rgba_in_place(&mut rgba);
+        }
+
+        Ok(rgba)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_into_pixmap_mut(
+        &mut self,
+        pm: &mut PixmapMut<'_>,
+        display_list: &DisplayList,
+        images: &ImageStore,
+        viewport: Viewport,
+        eff_dpr: f32,
+        scroll_x: f32,
+        scroll_y: f32,
+        zoom: f32,
+        start: Instant,
+    ) {
+        let phys_w = pm.width();
+        let phys_h = pm.height();
+
+        let eff_zoom = if zoom.is_finite() && zoom > 0.0 {
+            zoom.clamp(0.25, 8.0)
+        } else {
+            1.0
+        };
+        let scale = eff_dpr * eff_zoom;
+        let scroll_x = if scroll_x.is_finite() { scroll_x } else { 0.0 };
+        let scroll_y = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+
         // Clear framebuffer with page background color using fast memset / row-memcpy.
         let bg = display_list.background;
-        {
-            let pm = self.pixmap.as_mut().expect("pixmap allocated above");
-            fill_pixmap_fast(pm, bg);
-        }
+        fill_pixmap_fast(pm, bg);
 
         // Compute strict viewport culling bounds in CSS document coordinates.
         let overscan = self.config.overscan.max(0.0);
@@ -413,7 +591,6 @@ impl KestrelRenderer {
                         culled_commands += 1;
                         continue;
                     }
-                    let pm = self.pixmap.as_mut().expect("pixmap allocated");
                     draw_fill_rect(pm, phys, *color, active_clip);
                     drawn_commands += 1;
                 }
@@ -444,7 +621,6 @@ impl KestrelRenderer {
                         culled_commands += 1;
                         continue;
                     }
-                    let pm = self.pixmap.as_mut().expect("pixmap allocated");
                     draw_stroke_rect(pm, phys, *color, sw, active_clip);
                     drawn_commands += 1;
                 }
@@ -505,7 +681,6 @@ impl KestrelRenderer {
                     } else {
                         None
                     };
-                    let pm = self.pixmap.as_mut().expect("pixmap allocated");
                     draw_border_radius(
                         pm,
                         phys,
@@ -563,6 +738,7 @@ impl KestrelRenderer {
                     };
 
                     self.draw_text_command(
+                        pm,
                         phys,
                         text,
                         *color,
@@ -604,23 +780,10 @@ impl KestrelRenderer {
                         continue;
                     }
 
-                    self.draw_image_command(phys, image_key, alt, images, active_clip, scale);
+                    self.draw_image_command(pm, phys, image_key, alt, images, active_clip, scale);
                     drawn_commands += 1;
                 }
             }
-        }
-
-        // Convert premultiplied Pixmap buffer to straight RGBA8888.
-        // Fast path: when page background is opaque (a == 255), Porter-Duff SrcOver guarantees
-        // every pixel remains a == 255, so premultiplied and straight RGBA8888 are identical!
-        let mut rgba = self
-            .pixmap
-            .as_ref()
-            .expect("pixmap allocated")
-            .data()
-            .to_vec();
-        if bg.a < 255 {
-            unpremultiply_rgba_in_place(&mut rgba);
         }
 
         let glyph_stats_after = self.font_engine.cache_stats();
@@ -637,8 +800,6 @@ impl KestrelRenderer {
             physical_width: phys_w,
             physical_height: phys_h,
         };
-
-        Ok(rgba)
     }
 
     fn ensure_clip_mask(&mut self, phys_w: u32, phys_h: u32, clip: IntClipRect) {
@@ -676,6 +837,7 @@ impl KestrelRenderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_text_command(
         &mut self,
+        pm: &mut PixmapMut<'_>,
         phys_rect: Rect,
         text: &str,
         color: Color,
@@ -745,7 +907,6 @@ impl KestrelRenderer {
                 if glyph.width > 0 && glyph.height > 0 {
                     let gx = cursor_x.round() as i32 + glyph.xmin;
                     let gy = baseline_i - glyph.ymin - glyph.height as i32;
-                    let pm = self.pixmap.as_mut().expect("pixmap allocated");
                     blit_glyph_clipped(pm, glyph, gx, gy, color, clip);
                 }
                 cursor_x += glyph.advance_width;
@@ -755,14 +916,15 @@ impl KestrelRenderer {
                 let ul_y = baseline_y + (phys_font_size * 0.12).max(1.0);
                 let ul_h = (phys_font_size * 0.07).clamp(1.0, 3.0);
                 let ul_rect = Rect::new(start_x, ul_y, line_width, ul_h);
-                let pm = self.pixmap.as_mut().expect("pixmap allocated");
                 draw_fill_rect(pm, ul_rect, color, clip);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_image_command(
         &mut self,
+        pm: &mut PixmapMut<'_>,
         phys_rect: Rect,
         image_key: &str,
         alt: &str,
@@ -776,10 +938,12 @@ impl KestrelRenderer {
 
         let filter = self.config.image_filter;
         if let Some(img) = images.get(image_key) {
-            if img.width > 0 && img.height > 0 && img.rgba.len() >= (img.width as usize) * (img.height as usize) * 4 {
+            if img.width > 0
+                && img.height > 0
+                && img.rgba.len() >= (img.width as usize) * (img.height as usize) * 4
+            {
                 let is_straight = detect_straight_rgba(&img.rgba);
                 let dest = fit_aspect_ratio(phys_rect, img.width, img.height);
-                let pm = self.pixmap.as_mut().expect("pixmap allocated");
                 blit_image_scaled(pm, img, dest, clip, filter, !is_straight);
                 return;
             }
@@ -792,18 +956,14 @@ impl KestrelRenderer {
                 && cached.rgba.len() >= (cached.width as usize) * (cached.height as usize) * 4
             {
                 let dest = fit_aspect_ratio(phys_rect, cached.width, cached.height);
-                let pm = self.pixmap.as_mut().expect("pixmap allocated");
                 blit_image_scaled(pm, cached, dest, clip, filter, true);
                 return;
             }
         }
 
         // Graceful placeholder box + alt text when image isn't decoded or was blocked.
-        {
-            let pm = self.pixmap.as_mut().expect("pixmap allocated");
-            draw_fill_rect(pm, phys_rect, Color::rgb(241, 243, 244), clip);
-            draw_stroke_rect(pm, phys_rect, Color::rgb(218, 220, 224), scale.max(1.0), clip);
-        }
+        draw_fill_rect(pm, phys_rect, Color::rgb(241, 243, 244), clip);
+        draw_stroke_rect(pm, phys_rect, Color::rgb(218, 220, 224), scale.max(1.0), clip);
         if !alt.is_empty() && phys_rect.width >= 16.0 && phys_rect.height >= 12.0 {
             let pad = 4.0 * scale;
             let text_rect = Rect::new(
@@ -820,6 +980,7 @@ impl KestrelRenderer {
             });
             let fs = (12.0 * scale).clamp(8.0, 24.0);
             self.draw_text_command(
+                pm,
                 text_rect,
                 alt,
                 Color::TEXT_SECONDARY,
@@ -831,6 +992,20 @@ impl KestrelRenderer {
             );
         }
     }
+}
+
+fn validate_framebuffer_dims(phys_w: u32, phys_h: u32) -> KestrelResult<()> {
+    if phys_w == 0
+        || phys_h == 0
+        || phys_w > MAX_FRAMEBUFFER_DIM
+        || phys_h > MAX_FRAMEBUFFER_DIM
+        || (phys_w as u64) * (phys_h as u64) > MAX_FRAMEBUFFER_PIXELS
+    {
+        return Err(KestrelError::Render(format!(
+            "invalid framebuffer dimensions: {phys_w}x{phys_h}"
+        )));
+    }
+    Ok(())
 }
 
 impl Default for KestrelRenderer {
@@ -909,7 +1084,7 @@ fn to_skia_color(c: Color) -> SkiaColor {
 /// Clears a `tiny_skia::Pixmap` with a premultiplied color using `memset` when all
 /// 4 bytes match (e.g. `WHITE`, `TRANSPARENT`) or exponential `memcpy` doubling otherwise.
 #[inline]
-fn fill_pixmap_fast(pixmap: &mut Pixmap, bg: Color) {
+fn fill_pixmap_fast(pixmap: &mut PixmapMut<'_>, bg: Color) {
     let data = pixmap.data_mut();
     if data.is_empty() {
         return;
@@ -953,7 +1128,7 @@ fn doc_to_phys_rect(r: Rect, scroll_x: f32, scroll_y: f32, scale: f32) -> Rect {
     )
 }
 
-fn draw_fill_rect(pixmap: &mut Pixmap, rect: Rect, color: Color, clip: IntClipRect) {
+fn draw_fill_rect(pixmap: &mut PixmapMut<'_>, rect: Rect, color: Color, clip: IntClipRect) {
     if rect.is_empty() || color.is_transparent() || clip.is_empty() {
         return;
     }
@@ -1020,7 +1195,7 @@ fn draw_fill_rect(pixmap: &mut Pixmap, rect: Rect, color: Color, clip: IntClipRe
 }
 
 fn draw_stroke_rect(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     rect: Rect,
     color: Color,
     stroke_width: f32,
@@ -1127,7 +1302,7 @@ fn build_rounded_rect_path(rect: Rect, radii: [f32; 4]) -> Option<SkiaPath> {
 }
 
 fn draw_border_radius(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     rect: Rect,
     radii: [f32; 4],
     fill: Option<Color>,
@@ -1180,7 +1355,7 @@ fn draw_border_radius(
 /// using pre-clipped bounds (zero per-pixel bounds checks in the inner loop).
 #[inline]
 fn blit_glyph_clipped(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     glyph: &CachedGlyph,
     gx: i32,
     gy: i32,
@@ -1296,7 +1471,7 @@ fn detect_straight_rgba(rgba: &[u8]) -> bool {
 /// Scales and composites an [`ImageData`] buffer into `pixmap` using Nearest or Bilinear
 /// filtering, strictly clipped to `clip`.
 fn blit_image_scaled(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     img: &ImageData,
     dest: Rect,
     clip: IntClipRect,

@@ -16,7 +16,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::util::{extract_url_slice, is_same_site_hosts};
+use crate::util::{extract_url_slice, host_matches_suffix, is_same_site_hosts};
 
 /// Privacy / bloat category assigned to a blocking rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -180,20 +180,14 @@ impl DomainConstraint {
         }
         self.include.iter().any(|d| host_matches_suffix(ph, d))
     }
-}
 
-#[inline]
-fn host_matches_suffix(host: &str, suffix: &str) -> bool {
-    let h = host.trim_end_matches('.');
-    let s = suffix.trim_end_matches('.');
-    if h.len() < s.len() {
-        return false;
+    fn heap_bytes(&self) -> usize {
+        let inc = self.include.capacity() * std::mem::size_of::<Box<str>>()
+            + self.include.iter().map(|s| s.len()).sum::<usize>();
+        let exc = self.exclude.capacity() * std::mem::size_of::<Box<str>>()
+            + self.exclude.iter().map(|s| s.len()).sum::<usize>();
+        std::mem::size_of::<Self>() + inc + exc
     }
-    let tail = &h[h.len() - s.len()..];
-    if !tail.eq_ignore_ascii_case(s) {
-        return false;
-    }
-    h.len() == s.len() || h.as_bytes()[h.len() - s.len() - 1] == b'.'
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +232,10 @@ impl DomainRuleMeta {
             }
         }
         true
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.rule_label.len() + self.domains.as_ref().map_or(0, |d| d.heap_bytes())
     }
 }
 
@@ -321,6 +319,32 @@ impl DomainSuffixTrie {
         self.rule_count += 1;
     }
 
+    fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+        for node in &mut self.nodes {
+            node.children.shrink_to_fit();
+            node.extra_rules.shrink_to_fit();
+        }
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        let mut bytes = self.nodes.capacity() * std::mem::size_of::<TrieNode>();
+        for node in &self.nodes {
+            bytes += node.children.capacity() * std::mem::size_of::<TrieChild>();
+            for child in &node.children {
+                bytes += child.label.len();
+            }
+            if let Some(ref first) = node.first_rule {
+                bytes += first.heap_bytes();
+            }
+            bytes += node.extra_rules.capacity() * std::mem::size_of::<DomainRuleMeta>();
+            for extra in &node.extra_rules {
+                bytes += extra.heap_bytes();
+            }
+        }
+        bytes
+    }
+
     #[inline]
     fn find_child_idx(&self, node_idx: usize, hash: u64, label: &str) -> Option<u32> {
         let children = &self.nodes[node_idx].children;
@@ -334,7 +358,8 @@ impl DomainSuffixTrie {
         None
     }
 
-    /// Zero-allocation domain suffix lookup using a stack-allocated ASCII lowercase buffer.
+    /// Zero-allocation domain suffix lookup, borrowing directly when `host` is already lowercase
+    /// and falling back to a stack-allocated ASCII lowercase buffer only if uppercase bytes exist.
     #[inline]
     fn lookup<'a>(
         &'a self,
@@ -342,16 +367,23 @@ impl DomainSuffixTrie {
         page_host: Option<&str>,
         resource_type: ResourceType,
     ) -> Option<&'a DomainRuleMeta> {
+        if self.rule_count == 0 {
+            return None;
+        }
         let trimmed = host.trim_end_matches('.');
         if trimmed.is_empty() || trimmed.len() > 255 {
             return None;
         }
 
         let mut stack_buf = [0u8; 256];
-        for (dst, src) in stack_buf.iter_mut().zip(trimmed.bytes()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        let host_lower = std::str::from_utf8(&stack_buf[..trimmed.len()]).ok()?;
+        let host_lower: &str = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            for (dst, src) in stack_buf.iter_mut().zip(trimmed.bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&stack_buf[..trimmed.len()]).ok()?
+        } else {
+            trimmed
+        };
 
         let mut node_idx = 0usize;
         for label in host_lower.rsplit('.') {
@@ -436,6 +468,12 @@ impl PatternRule {
         }
         true
     }
+
+    fn heap_bytes(&self) -> usize {
+        self.pattern.len()
+            + self.rule_label.len()
+            + self.domains.as_ref().map_or(0, |d| d.heap_bytes())
+    }
 }
 
 #[inline]
@@ -443,15 +481,18 @@ fn is_url_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%')
 }
 
-#[derive(Debug, Clone, Default)]
+/// Compact 16-byte flat Aho-Corasick state (zero per-state heap allocations).
+#[derive(Debug, Clone, Copy, Default)]
 struct AcState {
-    transitions: Vec<(u8, u32)>,
+    trans_start: u32,
     fail: u32,
     output_start: u32,
+    trans_len: u16,
     output_len: u16,
 }
 
-/// Compact Aho-Corasick multi-pattern matcher with L1-resident ASCII root table.
+/// Compact Aho-Corasick multi-pattern matcher with L1-resident ASCII root table
+/// and flat contiguous transition/output arrays.
 ///
 /// Scans URLs in a single `O(len(url))` pass while ASCII-lowercasing on the fly,
 /// requiring **zero heap allocations**.
@@ -460,6 +501,7 @@ struct PatternAutomaton {
     rules: Vec<PatternRule>,
     root_ascii: [u32; 128],
     states: Vec<AcState>,
+    transitions: Vec<(u8, u32)>,
     outputs: Vec<u32>,
     dirty: bool,
 }
@@ -476,6 +518,7 @@ impl PatternAutomaton {
             rules: Vec::new(),
             root_ascii: [0; 128],
             states: vec![AcState::default()],
+            transitions: Vec::new(),
             outputs: Vec::new(),
             dirty: false,
         }
@@ -494,25 +537,27 @@ impl PatternAutomaton {
             return;
         }
         self.states.clear();
-        self.states.push(AcState::default());
+        self.transitions.clear();
         self.outputs.clear();
         self.root_ascii = [0; 128];
 
+        let mut trie_edges: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
         let mut node_outputs: Vec<Vec<u32>> = vec![Vec::new()];
+        let mut fails: Vec<u32> = vec![0];
 
-        // 1. Insert all lowercase patterns into trie.
+        // 1. Insert all lowercase patterns into temporary trie.
         for (rule_idx, rule) in self.rules.iter().enumerate() {
             let mut cur = 0usize;
             for &b in rule.pattern.as_bytes() {
                 let lb = b.to_ascii_lowercase();
-                let next = match self.states[cur].transitions.binary_search_by_key(&lb, |&(k, _)| k)
-                {
-                    Ok(pos) => self.states[cur].transitions[pos].1 as usize,
+                let next = match trie_edges[cur].binary_search_by_key(&lb, |&(k, _)| k) {
+                    Ok(pos) => trie_edges[cur][pos].1 as usize,
                     Err(pos) => {
-                        let new_id = self.states.len() as u32;
-                        self.states.push(AcState::default());
+                        let new_id = trie_edges.len() as u32;
+                        trie_edges.push(Vec::new());
                         node_outputs.push(Vec::new());
-                        self.states[cur].transitions.insert(pos, (lb, new_id));
+                        fails.push(0);
+                        trie_edges[cur].insert(pos, (lb, new_id));
                         new_id as usize
                     }
                 };
@@ -523,7 +568,7 @@ impl PatternAutomaton {
 
         // 2. Build failure links via BFS and populate root direct ASCII dispatch table.
         let mut queue = VecDeque::new();
-        for &(b, next) in &self.states[0].transitions {
+        for &(b, next) in &trie_edges[0] {
             if (b as usize) < 128 {
                 self.root_ascii[b as usize] = next;
             }
@@ -531,19 +576,20 @@ impl PatternAutomaton {
         }
 
         while let Some(u) = queue.pop_front() {
-            let transitions = self.states[u as usize].transitions.clone();
-            for (b, v) in transitions {
-                let mut f = self.states[u as usize].fail;
+            let edge_count = trie_edges[u as usize].len();
+            for e_idx in 0..edge_count {
+                let (b, v) = trie_edges[u as usize][e_idx];
+                let mut f = fails[u as usize];
                 let target = loop {
-                    if let Some(nxt) = self.find_transition(f, b) {
+                    if let Some(nxt) = find_temp_edge(&trie_edges, f, b) {
                         break nxt;
                     }
                     if f == 0 {
                         break 0;
                     }
-                    f = self.states[f as usize].fail;
+                    f = fails[f as usize];
                 };
-                self.states[v as usize].fail = target;
+                fails[v as usize] = target;
                 if !node_outputs[target as usize].is_empty() {
                     let inherited = node_outputs[target as usize].clone();
                     node_outputs[v as usize].extend(inherited);
@@ -552,18 +598,51 @@ impl PatternAutomaton {
             }
         }
 
-        // 3. Flatten outputs into a single contiguous array.
-        for (state_idx, outs) in node_outputs.into_iter().enumerate() {
-            if !outs.is_empty() {
-                let start = self.outputs.len() as u32;
-                let len = outs.len().min(u16::MAX as usize) as u16;
-                self.outputs.extend_from_slice(&outs[..len as usize]);
-                self.states[state_idx].output_start = start;
-                self.states[state_idx].output_len = len;
+        // 3. Flatten states, transitions, and outputs into contiguous cache-friendly arrays.
+        let total_states = trie_edges.len();
+        let total_trans: usize = trie_edges.iter().map(Vec::len).sum();
+        let total_outs: usize = node_outputs.iter().map(Vec::len).sum();
+
+        self.states.reserve_exact(total_states);
+        self.transitions.reserve_exact(total_trans);
+        self.outputs.reserve_exact(total_outs);
+
+        for state_idx in 0..total_states {
+            let edges = &trie_edges[state_idx];
+            let trans_start = self.transitions.len() as u32;
+            let trans_len = edges.len() as u16;
+            self.transitions.extend_from_slice(edges);
+
+            let outs = &node_outputs[state_idx];
+            let output_start = self.outputs.len() as u32;
+            let output_len = outs.len().min(u16::MAX as usize) as u16;
+            if output_len > 0 {
+                self.outputs.extend_from_slice(&outs[..output_len as usize]);
             }
+
+            self.states.push(AcState {
+                trans_start,
+                fail: fails[state_idx],
+                output_start,
+                trans_len,
+                output_len,
+            });
         }
 
+        self.rules.shrink_to_fit();
+        self.states.shrink_to_fit();
+        self.transitions.shrink_to_fit();
+        self.outputs.shrink_to_fit();
         self.dirty = false;
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        let rules_bytes = self.rules.capacity() * std::mem::size_of::<PatternRule>()
+            + self.rules.iter().map(PatternRule::heap_bytes).sum::<usize>();
+        let states_bytes = self.states.capacity() * std::mem::size_of::<AcState>();
+        let trans_bytes = self.transitions.capacity() * std::mem::size_of::<(u8, u32)>();
+        let outs_bytes = self.outputs.capacity() * std::mem::size_of::<u32>();
+        rules_bytes + states_bytes + trans_bytes + outs_bytes
     }
 
     #[inline]
@@ -572,9 +651,15 @@ impl PatternAutomaton {
             let nxt = self.root_ascii[byte as usize];
             return if nxt != 0 { Some(nxt) } else { None };
         }
-        let transitions = &self.states[state as usize].transitions;
+        let st = &self.states[state as usize];
+        let len = st.trans_len as usize;
+        if len == 0 {
+            return None;
+        }
+        let start = st.trans_start as usize;
+        let transitions = &self.transitions[start..start + len];
         // Most non-root states have 1-3 edges; linear scan beats binary search for small N.
-        if transitions.len() <= 8 {
+        if len <= 8 {
             for &(k, v) in transitions {
                 if k == byte {
                     return Some(v);
@@ -609,15 +694,19 @@ impl PatternAutomaton {
 
         for (i, &raw_b) in bytes.iter().enumerate() {
             let b = raw_b.to_ascii_lowercase();
-            state = if state == 0 {
-                if (b as usize) < 128 {
+            if state == 0 {
+                let nxt = if (b as usize) < 128 {
                     self.root_ascii[b as usize]
                 } else {
                     self.find_transition(0, b).unwrap_or(0)
+                };
+                if nxt == 0 {
+                    continue;
                 }
+                state = nxt;
             } else {
                 let mut cur = state;
-                loop {
+                state = loop {
                     if let Some(nxt) = self.find_transition(cur, b) {
                         break nxt;
                     }
@@ -625,8 +714,11 @@ impl PatternAutomaton {
                         break 0;
                     }
                     cur = self.states[cur as usize].fail;
+                };
+                if state == 0 {
+                    continue;
                 }
-            };
+            }
 
             let st = &self.states[state as usize];
             if st.output_len > 0 {
@@ -645,6 +737,15 @@ impl PatternAutomaton {
     }
 }
 
+#[inline]
+fn find_temp_edge(trie_edges: &[Vec<(u8, u32)>], state: u32, byte: u8) -> Option<u32> {
+    let edges = &trie_edges[state as usize];
+    edges
+        .binary_search_by_key(&byte, |&(k, _)| k)
+        .ok()
+        .map(|pos| edges[pos].1)
+}
+
 #[derive(Debug, Default)]
 struct CompiledRules {
     block_domains: DomainSuffixTrie,
@@ -655,8 +756,18 @@ struct CompiledRules {
 
 impl CompiledRules {
     fn compile_all(&mut self) {
+        self.block_domains.shrink_to_fit();
+        self.allow_domains.shrink_to_fit();
         self.block_patterns.compile();
         self.allow_patterns.compile();
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.block_domains.estimated_memory_bytes()
+            + self.allow_domains.estimated_memory_bytes()
+            + self.block_patterns.estimated_memory_bytes()
+            + self.allow_patterns.estimated_memory_bytes()
     }
 }
 
@@ -1005,6 +1116,28 @@ impl AdBlockEngine {
         report
     }
 
+    /// Returns the estimated total RAM footprint (struct + compiled tries, automata, and strings)
+    /// of this [`AdBlockEngine`] in bytes.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let rules = self.rules.read();
+        std::mem::size_of::<Self>() + rules.estimated_memory_bytes()
+    }
+
+    /// Zero-allocation fast-path check designed for Android `WebViewClient.shouldInterceptRequest`.
+    ///
+    /// Accepts full URLs (or bare hostnames) for `page_url`, extracting hosts without allocating
+    /// a `url::Url` struct, and evaluates domain + Aho-Corasick pattern rules in well under 1 µs.
+    #[inline]
+    pub fn check_url_fast(
+        &self,
+        url: &str,
+        page_url: Option<&str>,
+        resource_type: ResourceType,
+    ) -> Option<BlockCategory> {
+        let page_host = page_url.and_then(extract_url_slice).map(|s| s.host);
+        self.check_category(url, page_host, resource_type)
+    }
+
     /// Zero-allocation fast-path check returning `Some(BlockCategory)` if blocked or `None` if allowed.
     ///
     /// Performs **zero heap allocations** for both allowed and blocked URLs while still
@@ -1026,10 +1159,11 @@ impl AdBlockEngine {
         };
         let rules = self.rules.read();
 
-        if rules
-            .allow_domains
-            .lookup(slice.host, page_host, resource_type)
-            .is_some()
+        if rules.allow_domains.rule_count > 0
+            && rules
+                .allow_domains
+                .lookup(slice.host, page_host, resource_type)
+                .is_some()
         {
             self.counters.record_allow();
             return None;
@@ -1039,10 +1173,11 @@ impl AdBlockEngine {
             .block_domains
             .lookup(slice.host, page_host, resource_type)
         {
-            if rules
-                .allow_patterns
-                .find_match(url, slice.host, page_host, resource_type)
-                .is_some()
+            if !rules.allow_patterns.rules.is_empty()
+                && rules
+                    .allow_patterns
+                    .find_match(url, slice.host, page_host, resource_type)
+                    .is_some()
             {
                 self.counters.record_allow();
                 return None;
@@ -1055,10 +1190,11 @@ impl AdBlockEngine {
             .block_patterns
             .find_match(url, slice.host, page_host, resource_type)
         {
-            if rules
-                .allow_patterns
-                .find_match(url, slice.host, page_host, resource_type)
-                .is_some()
+            if !rules.allow_patterns.rules.is_empty()
+                && rules
+                    .allow_patterns
+                    .find_match(url, slice.host, page_host, resource_type)
+                    .is_some()
             {
                 self.counters.record_allow();
                 return None;
@@ -1090,10 +1226,11 @@ impl RequestFilter for AdBlockEngine {
 
         let rules = self.rules.read();
 
-        if rules
-            .allow_domains
-            .lookup(slice.host, page_host, resource_type)
-            .is_some()
+        if rules.allow_domains.rule_count > 0
+            && rules
+                .allow_domains
+                .lookup(slice.host, page_host, resource_type)
+                .is_some()
         {
             self.counters.record_allow();
             return BlockDecision::Allow;
@@ -1103,10 +1240,11 @@ impl RequestFilter for AdBlockEngine {
             .block_domains
             .lookup(slice.host, page_host, resource_type)
         {
-            if rules
-                .allow_patterns
-                .find_match(url, slice.host, page_host, resource_type)
-                .is_some()
+            if !rules.allow_patterns.rules.is_empty()
+                && rules
+                    .allow_patterns
+                    .find_match(url, slice.host, page_host, resource_type)
+                    .is_some()
             {
                 self.counters.record_allow();
                 return BlockDecision::Allow;
@@ -1121,10 +1259,11 @@ impl RequestFilter for AdBlockEngine {
             .block_patterns
             .find_match(url, slice.host, page_host, resource_type)
         {
-            if rules
-                .allow_patterns
-                .find_match(url, slice.host, page_host, resource_type)
-                .is_some()
+            if !rules.allow_patterns.rules.is_empty()
+                && rules
+                    .allow_patterns
+                    .find_match(url, slice.host, page_host, resource_type)
+                    .is_some()
             {
                 self.counters.record_allow();
                 return BlockDecision::Allow;
@@ -1302,19 +1441,37 @@ fn is_pure_domain_rule(candidate: &str) -> bool {
         && !candidate.ends_with('.')
 }
 
-/// Curated, high-impact global ruleset covering ad networks, trackers, analytics/telemetry,
-/// browser fingerprinting scripts, cookie-nag overlays, and web cryptominers.
+/// Curated, high-impact global ruleset covering YouTube, Reddit, major global & Turkish ad networks,
+/// trackers, analytics/telemetry, browser fingerprinting scripts, cookie-nag overlays, and cryptominers.
+///
+/// Explicitly avoids blocking functional media, API, auth, or CDN domains (`youtube.com`,
+/// `googlevideo.com`, `ytimg.com`, `yt3.ggpht.com`, `accounts.google.com`, `gstatic.com`,
+/// `reddit.com`, `i.redd.it`, `v.redd.it`, `preview.redd.it`, `external-preview.redd.it`,
+/// `styles.redditmedia.com`, `www.redditstatic.com`, `oauth.reddit.com`, `gateway.reddit.com`).
 fn load_builtin_rules(compiled: &mut CompiledRules) {
     const AD_DOMAINS: &[&str] = &[
+        // Google / YouTube ad serving (never blocks youtube.com, googlevideo.com, ytimg.com, gstatic.com)
         "doubleclick.net",
         "googlesyndication.com",
         "googleadservices.com",
         "adservice.google.com",
+        "adservice.google.com.tr",
+        "adservice.google.co.uk",
+        "adservice.google.de",
+        "adservice.google.fr",
         "2mdn.net",
+        "ads.youtube.com",
+        "ad.youtube.com",
+        "imasdk.googleapis.com",
+        // Reddit ad serving (never blocks reddit.com, redd.it, redditstatic.com, styles.redditmedia.com)
+        "ads.reddit.com",
+        "ad-delivery.net",
+        // Major global programmatic ad exchanges & native ad networks
         "adnxs.com",
         "adsrvr.org",
         "advertising.com",
         "amazon-adsystem.com",
+        "adsystem.com",
         "criteo.com",
         "criteo.net",
         "pubmatic.com",
@@ -1335,7 +1492,9 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "gumgum.com",
         "teads.tv",
         "outbrain.com",
+        "outbrainimg.com",
         "taboola.com",
+        "taboolasyndication.com",
         "revcontent.com",
         "mgid.com",
         "zergnet.com",
@@ -1352,6 +1511,8 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "juicyads.com",
         "adsterra.com",
         "monetag.com",
+        "syndication.realsrv.com",
+        "syndication.exdynsrv.com",
         "unityads.unity3d.com",
         "applovin.com",
         "vungle.com",
@@ -1367,9 +1528,9 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "ads.linkedin.com",
         "ads.twitter.com",
         "ads-twitter.com",
+        "ads-api.twitter.com",
         "ads.tiktok.com",
         "ads.pinterest.com",
-        "ads.reddit.com",
         "ads.snapchat.com",
         "bat.bing.com",
         "moatads.com",
@@ -1382,7 +1543,6 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "spotxchange.com",
         "springserve.com",
         "freewheel.tv",
-        "imasdk.googleapis.com",
         "an.yandex.ru",
         "ad.mail.ru",
         "cpro.baidu.com",
@@ -1394,22 +1554,50 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "steelhousemedia.com",
         "rtbhouse.com",
         "zemanta.com",
+        // Turkish ad networks & publisher ad hosts
+        "reklamstore.com",
+        "reklamz.com",
+        "admatic.com.tr",
+        "pixad.com.tr",
+        "wordego.com",
+        "adhood.com",
+        "reklamup.com",
+        "adtarget.com.tr",
+        "admost.com",
+        "virgul.com",
+        "medyanet.com.tr",
+        "ad.donanimhaber.com",
+        "reklam.haberler.com",
+        "ads.hepsiburada.com",
+        "ad.n11.com",
     ];
 
     const TRACKER_DOMAINS: &[&str] = &[
+        // Meta / Social / TikTok / Reddit tracking pixels & beacons
         "connect.facebook.net",
         "pixel.facebook.com",
         "an.facebook.com",
         "tr.snapchat.com",
         "sc-static.net",
         "analytics.tiktok.com",
+        "analytics-sg.tiktok.com",
         "business-api.tiktok.com",
+        "mon.tiktokv.com",
+        "log-va.tiktokv.com",
+        "telemetry.tiktok.com",
         "px.ads.linkedin.com",
         "snap.licdn.com",
         "analytics.twitter.com",
         "ct.pinterest.com",
+        // Reddit telemetry / click / pixel endpoints (never blocks reddit.com or styles.redditmedia.com)
         "alb.reddit.com",
+        "events.reddit.com",
         "events.redditmedia.com",
+        "e.reddit.com",
+        "out.reddit.com",
+        "d.reddit.com",
+        "pixel.redditmedia.com",
+        // Global cross-site trackers, DMPs & mobile attribution
         "quantserve.com",
         "scorecardresearch.com",
         "bluekai.com",
@@ -1441,6 +1629,15 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "kochava.com",
         "singular.net",
         "mc.yandex.ru",
+        "fls-na.amazon.com",
+        "fls-eu.amazon.com",
+        "unagi.amazon.com",
+        // Turkish / EMEA measurement & marketing trackers
+        "gemius.pl",
+        "gemius.com.tr",
+        "useinsider.com",
+        "cdn.segmentify.com",
+        "sayyac.com",
     ];
 
     const ANALYTICS_DOMAINS: &[&str] = &[
@@ -1449,6 +1646,7 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "googletagservices.com",
         "analytics.google.com",
         "hotjar.com",
+        "hotjar.io",
         "fullstory.com",
         "mouseflow.com",
         "crazyegg.com",
@@ -1458,6 +1656,7 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "mxpnl.com",
         "segment.io",
         "cdn.segment.com",
+        "api.segment.com",
         "api.segment.io",
         "amplitude.com",
         "heapanalytics.com",
@@ -1468,9 +1667,21 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "inspectlet.com",
         "clicktale.net",
         "contentsquare.net",
+        // Error / RUM telemetry ingestion (keeps sentry.io dashboard accessible)
+        "ingest.sentry.io",
+        "ingest.us.sentry.io",
+        "ingest.de.sentry.io",
+        "sentry-cdn.com",
+        "notify.bugsnag.com",
+        "sessions.bugsnag.com",
         "bam.nr-data.net",
         "js-agent.newrelic.com",
         "browser-intake-datadoghq.com",
+        "datadoghq-browser-agent.com",
+        // Reddit & publisher telemetry
+        "w3-reporting.reddit.com",
+        "error-tracking.reddit.com",
+        "analytics.trendyol.com",
         "chartbeat.com",
         "parsely.com",
         "kissmetrics.com",
@@ -1503,19 +1714,28 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
     ];
 
     const COOKIE_NAG_DOMAINS: &[&str] = &[
-        "cdn.cookielaw.org",
+        "fundingchoicesmessages.google.com",
+        "cookielaw.org",
         "geolocation.onetrust.com",
+        "consent.onetrust.com",
+        "cdn-ukwest.onetrust.com",
+        "cdn-apac.onetrust.com",
         "optanon.blob.core.windows.net",
         "consent.cookiebot.com",
         "consentcdn.cookiebot.com",
         "cmp.quantcast.com",
         "quantcast.mgr.consensu.org",
+        "choice.inmobi.com",
         "consent.trustarc.com",
         "sdk.privacy-center.org",
+        "cdn.didomi.io",
         "cdn.privacy-mgmt.com",
+        "cdn.sourcepoint.com",
+        "sp-prod.net",
         "app.usercentrics.eu",
         "web.cmp.usercentrics.eu",
         "cmp.osano.com",
+        "cmp.uniconsent.com",
         "cdn-cookieyes.com",
         "cs.iubenda.com",
         "consentmanager.net",
@@ -1536,7 +1756,12 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         "jsecoin.com",
         "minero.cc",
         "webminepool.com",
+        "webminerpool.com",
         "monerominer.rocks",
+        "coinimp.com",
+        "deepminer.net",
+        "minemytraffic.com",
+        "crypto-webminer.com",
         "2giga.link",
         "ppoi.org",
     ];
@@ -1566,46 +1791,67 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
         }
     }
 
-    // High-signal URL path / script patterns (scoped tightly to avoid false positives).
-    const URL_PATTERNS: &[(&str, BlockCategory, ResourceTypeMask, ThirdPartyMode)] = &[
-        ("/pagead/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/adsbygoogle.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/adserver/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/adservice/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/doubleclick/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/prebid.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/prebid.min.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/pubads_impl", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/gpt.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly),
-        ("/sponsored-ads/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/ad-banner/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/popunder.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/gtag/js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/gtm.js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/analytics.js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly),
-        ("/ga.js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly),
-        ("/collect?v=", BlockCategory::Analytics, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/g/collect?", BlockCategory::Analytics, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/beacon.min.js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly),
-        ("/telemetry/", BlockCategory::Analytics, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::ThirdPartyOnly),
-        ("/fbevents.js", BlockCategory::Tracker, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/uwt.js", BlockCategory::Tracker, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly),
-        ("/bat.js", BlockCategory::Tracker, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly),
-        ("/quant.js", BlockCategory::Tracker, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/pixel.gif", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::ThirdPartyOnly),
-        ("/1x1.gif", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::ThirdPartyOnly),
-        ("/tracking-pixel", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any),
-        ("/fingerprint.js", BlockCategory::Fingerprinting, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/fingerprint2.js", BlockCategory::Fingerprinting, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/fp.min.js", BlockCategory::Fingerprinting, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/cookie-consent.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/cookiebanner.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/cookie-banner.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/otbannersdk.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
-        ("/otsdkstub.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any),
+    // High-signal URL path / script patterns: (pattern, category, resource_mask, third_party, require_separator_end)
+    // Scoped tightly so YouTube video playback/API (`youtubei/v1/player`, `next`, `browse`, `videoplayback`),
+    // Reddit pages/media/OAuth, and normal site paths are NEVER falsely matched.
+    const URL_PATTERNS: &[(&str, BlockCategory, ResourceTypeMask, ThirdPartyMode, bool)] = &[
+        // YouTube ad & telemetry paths (zero breakage on watch/player/next/browse/videoplayback)
+        ("/pagead/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/api/stats/ads", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, true),
+        ("/api/stats/qoe?adformat=", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/ptracking", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, true),
+        ("/get_midroll_info", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, true),
+        ("/youtubei/v1/log_event", BlockCategory::Analytics, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, true),
+        ("/generate_204?", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        // Reddit Shreddit event telemetry path
+        ("/svc/shreddit/events", BlockCategory::Analytics, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, true),
+        // Meta & X/Twitter conversion pixels on first-party domains
+        ("facebook.com/tr?", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("facebook.com/tr/?", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("twitter.com/i/adsct", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, true),
+        ("t.co/i/adsct", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, true),
+        // Global ad scripts & paths
+        ("/adsbygoogle.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/adserver/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/adservice/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/doubleclick/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/prebid.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/prebid.min.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/pubads_impl", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/gpt.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly, false),
+        ("/sponsored-ads/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/ad-banner/", BlockCategory::Ads, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/popunder.js", BlockCategory::Ads, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        // Analytics & beacons
+        ("/gtag/js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/gtm.js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/analytics.js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly, false),
+        ("/ga.js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly, false),
+        ("/collect?v=", BlockCategory::Analytics, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/g/collect?", BlockCategory::Analytics, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        ("/beacon.min.js", BlockCategory::Analytics, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly, false),
+        ("/telemetry/", BlockCategory::Analytics, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::ThirdPartyOnly, false),
+        // Tracking pixels & tags
+        ("/fbevents.js", BlockCategory::Tracker, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/uwt.js", BlockCategory::Tracker, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly, false),
+        ("/bat.js", BlockCategory::Tracker, ResourceTypeMask::SCRIPT, ThirdPartyMode::ThirdPartyOnly, false),
+        ("/quant.js", BlockCategory::Tracker, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/pixel.gif", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::ThirdPartyOnly, false),
+        ("/1x1.gif", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::ThirdPartyOnly, false),
+        ("/tracking-pixel", BlockCategory::Tracker, ResourceTypeMask::NON_DOCUMENT, ThirdPartyMode::Any, false),
+        // Fingerprinting scripts
+        ("/fingerprint.js", BlockCategory::Fingerprinting, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/fingerprint2.js", BlockCategory::Fingerprinting, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/fp.min.js", BlockCategory::Fingerprinting, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        // Cookie-nag scripts
+        ("/cookie-consent.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/cookiebanner.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/cookie-banner.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/otbannersdk.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
+        ("/otsdkstub.js", BlockCategory::CookieNag, ResourceTypeMask::SCRIPT, ThirdPartyMode::Any, false),
     ];
 
-    for &(pattern, category, resource_mask, third_party) in URL_PATTERNS {
+    for &(pattern, category, resource_mask, third_party, require_separator_end) in URL_PATTERNS {
         let label: Box<str> = format!("{}:{}", category.as_str(), pattern).into();
         compiled.block_patterns.push_rule(PatternRule {
             pattern: pattern.into(),
@@ -1613,7 +1859,7 @@ fn load_builtin_rules(compiled: &mut CompiledRules) {
             resource_mask,
             third_party,
             anchor_start: false,
-            require_separator_end: false,
+            require_separator_end,
             domains: None,
             rule_label: label,
         });

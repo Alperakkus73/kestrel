@@ -461,7 +461,27 @@ impl SecurityPolicy {
 
     /// Clears dynamically learned HSTS entries while preserving preloaded entries.
     pub fn clear_dynamic_hsts(&self) {
-        self.hsts.write().retain(|_, v| v.preloaded);
+        let mut table = self.hsts.write();
+        table.retain(|_, v| v.preloaded);
+        table.shrink_to_fit();
+    }
+
+    /// Removes expired non-preloaded HSTS entries. Returns the number of entries pruned.
+    pub fn prune_expired_hsts(&self) -> usize {
+        let now = now_unix_secs();
+        let mut table = self.hsts.write();
+        let before = table.len();
+        table.retain(|_, v| v.preloaded || v.expires_at_unix > now);
+        before.saturating_sub(table.len())
+    }
+
+    /// Returns the estimated heap + struct RAM footprint of this [`SecurityPolicy`] in bytes.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let table = self.hsts.read();
+        let key_bytes: usize = table.keys().map(String::capacity).sum();
+        std::mem::size_of::<Self>()
+            + table.capacity() * (std::mem::size_of::<String>() + std::mem::size_of::<HstsEntry>() + 8)
+            + key_bytes
     }
 
     /// Evaluates W3C Mixed-Content policy for a subresource requested by `page_url`.

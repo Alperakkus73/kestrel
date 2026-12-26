@@ -1,303 +1,413 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
-    android:id="@+id/rootContainer"
+    android:id="@+id/rootFrame"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/kestrel_surface"
-    android:orientation="vertical">
+    android:background="@color/kestrel_surface">
 
-    <!-- Main Rust-Rendered Web Viewport + Floating Performance HUD -->
-    <FrameLayout
-        android:id="@+id/viewportContainer"
+    <!-- Main Browser Chrome + Hybrid Dual-Engine Viewport -->
+    <LinearLayout
+        android:id="@+id/rootContainer"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
-        <dev.kestrel.browser.BrowserCanvasView
-            android:id="@+id/browserCanvas"
+        <!-- Hybrid Viewport Area: Native Start Page | Lazy Single WebView | Zero-Copy Rust Lite Canvas -->
+        <FrameLayout
+            android:id="@+id/viewportContainer"
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@color/kestrel_canvas_bg"
-            android:focusable="true"
-            android:focusableInTouchMode="true" />
+            android:layout_height="0dp"
+            android:layout_weight="1">
 
-        <com.google.android.material.progressindicator.LinearProgressIndicator
-            android:id="@+id/progressLoading"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_gravity="top"
-            android:indeterminate="true"
-            android:visibility="gone"
-            app:indicatorColor="@color/kestrel_secondary"
-            app:trackColor="@android:color/transparent"
-            app:trackThickness="3dp" />
+            <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+                android:id="@+id/swipeRefresh"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent">
 
-        <!-- Live Performance Telemetry HUD Overlay -->
-        <LinearLayout
-            android:id="@+id/hudPanel"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="top|end"
-            android:layout_margin="12dp"
-            android:background="@drawable/bg_hud_panel"
-            android:elevation="6dp"
-            android:minWidth="216dp"
-            android:orientation="vertical"
-            android:paddingHorizontal="12dp"
-            android:paddingVertical="10dp"
-            android:visibility="gone">
+                <FrameLayout
+                    android:id="@+id/engineViewportHost"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent">
 
-            <LinearLayout
+                    <!-- 1. Zero-RAM Native Start Page (visible at idle: 0 WebViews, 0 Bitmaps) -->
+                    <include
+                        android:id="@+id/startPage"
+                        layout="@layout/view_start_page"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent" />
+
+                    <!-- 2. Lazy Single WebView Host (remains empty until first real http/https load) -->
+                    <FrameLayout
+                        android:id="@+id/webViewContainer"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:visibility="gone" />
+
+                    <!-- 3. Pure-Rust Ultra-Lite DirectByteBuffer Surface (0 buffers until Lite mode active) -->
+                    <dev.kestrel.browser.BrowserCanvasView
+                        android:id="@+id/browserCanvas"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:background="@color/kestrel_canvas_bg"
+                        android:focusable="true"
+                        android:focusableInTouchMode="true"
+                        android:visibility="gone" />
+                </FrameLayout>
+            </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/progressLoading"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:layout_gravity="top"
+                android:max="100"
+                android:visibility="gone"
+                app:indicatorColor="@color/kestrel_primary"
+                app:trackColor="@android:color/transparent"
+                app:trackThickness="3dp" />
 
-                <TextView
-                    android:layout_width="0dp"
+            <!-- Live Performance & Memory HUD Overlay -->
+            <LinearLayout
+                android:id="@+id/hudPanel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|end"
+                android:layout_margin="10dp"
+                android:background="@drawable/bg_hud_panel"
+                android:elevation="6dp"
+                android:minWidth="228dp"
+                android:orientation="vertical"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="9dp"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:fontFamily="monospace"
-                    android:letterSpacing="0.08"
-                    android:text="@string/hud_title"
-                    android:textColor="@color/kestrel_hud_accent"
-                    android:textSize="10sp"
-                    android:textStyle="bold" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:fontFamily="monospace"
+                        android:letterSpacing="0.07"
+                        android:text="@string/hud_title"
+                        android:textColor="@color/kestrel_hud_accent"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvHudFps"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:text="IDLE"
+                        android:textColor="@color/kestrel_hud_good"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="5dp"
+                    android:background="#26FFFFFF" />
 
                 <TextView
-                    android:id="@+id/tvHudFps"
+                    android:id="@+id/tvHudRam"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="monospace"
-                    android:text="60 fps"
+                    android:text="VmRSS  : -- MB (Rust -- KB)"
+                    android:textColor="@color/kestrel_hud_text"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/tvHudShield"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:fontFamily="monospace"
+                    android:text="Shield : 0 blk | 0 KB | 0 trk"
                     android:textColor="@color/kestrel_hud_good"
-                    android:textSize="10sp"
-                    android:textStyle="bold" />
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/tvHudTabs"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:fontFamily="monospace"
+                    android:text="Tabs   : 1 (0 hib) | WV: 0"
+                    android:textColor="@color/kestrel_hud_text"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/tvHudEngineMode"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:fontFamily="monospace"
+                    android:text="Mode   : Start (0 WebView)"
+                    android:textColor="@color/kestrel_hud_warn"
+                    android:textSize="10sp" />
             </LinearLayout>
+
+            <!-- Instant Offline Rust History / Bookmark Autocomplete Panel -->
+            <LinearLayout
+                android:id="@+id/autocompletePanel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom"
+                android:layout_marginHorizontal="10dp"
+                android:background="@drawable/bg_autocomplete_panel"
+                android:elevation="10dp"
+                android:orientation="vertical"
+                android:paddingVertical="4dp"
+                android:visibility="gone">
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/rvAutocomplete"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:overScrollMode="never" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <!-- Bottom Ergonomic Browser Chrome -->
+        <LinearLayout
+            android:id="@+id/bottomChrome"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/kestrel_surface_bar"
+            android:elevation="8dp"
+            android:orientation="vertical">
 
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"
-                android:layout_marginVertical="6dp"
-                android:background="#26FFFFFF" />
+                android:background="@color/kestrel_outline" />
 
-            <TextView
-                android:id="@+id/tvHudRam"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:fontFamily="monospace"
-                android:text="RAM     : 0.0 MB"
-                android:textColor="@color/kestrel_hud_text"
-                android:textSize="11sp" />
-
-            <TextView
-                android:id="@+id/tvHudParseLayout"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:fontFamily="monospace"
-                android:text="Parse   : 0.0ms | Layout: 0.0ms"
-                android:textColor="@color/kestrel_hud_text"
-                android:textSize="11sp" />
-
-            <TextView
-                android:id="@+id/tvHudPaintFetch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:fontFamily="monospace"
-                android:text="Paint   : 0.0ms | Fetch : 0.0ms"
-                android:textColor="@color/kestrel_hud_text"
-                android:textSize="11sp" />
-
-            <TextView
-                android:id="@+id/tvHudDomBlocked"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:fontFamily="monospace"
-                android:text="DOM     : 0     | Shield: 0"
-                android:textColor="@color/kestrel_hud_good"
-                android:textSize="11sp" />
-
-            <TextView
-                android:id="@+id/tvHudEngineMode"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:fontFamily="monospace"
-                android:text="Engine  : Rust JNI"
-                android:textColor="@color/kestrel_hud_warn"
-                android:textSize="10sp" />
-        </LinearLayout>
-    </FrameLayout>
-
-    <!-- Bottom Ergonomic Browser Chrome -->
-    <LinearLayout
-        android:id="@+id/bottomChrome"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@color/kestrel_surface_bar"
-        android:elevation="8dp"
-        android:orientation="vertical">
-
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="@color/kestrel_outline" />
-
-        <!-- Omnibox Pill Row -->
-        <LinearLayout
-            android:id="@+id/omniboxContainer"
-            android:layout_width="match_parent"
-            android:layout_height="46dp"
-            android:layout_marginHorizontal="12dp"
-            android:layout_marginTop="8dp"
-            android:background="@drawable/bg_omnibox"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingHorizontal="10dp">
-
-            <ImageView
-                android:id="@+id/ivSecurityIcon"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:layout_marginEnd="8dp"
-                android:contentDescription="@string/cd_security"
-                android:src="@drawable/ic_search" />
-
-            <EditText
-                android:id="@+id/etOmnibox"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="@android:color/transparent"
-                android:ellipsize="end"
-                android:hint="@string/omnibox_hint"
-                android:imeOptions="actionGo"
-                android:importantForAutofill="no"
-                android:inputType="textUri"
-                android:maxLines="1"
-                android:selectAllOnFocus="true"
-                android:singleLine="true"
-                android:textColor="@color/kestrel_on_surface"
-                android:textColorHint="@color/kestrel_on_surface_variant"
-                android:textSize="14sp" />
-
-            <!-- Ad-Shield Badge Pill -->
+            <!-- Omnibox Pill Row -->
             <LinearLayout
-                android:id="@+id/btnAdShield"
-                android:layout_width="wrap_content"
-                android:layout_height="28dp"
-                android:layout_marginStart="6dp"
-                android:background="@drawable/bg_shield_pill"
-                android:clickable="true"
-                android:contentDescription="@string/cd_ad_shield"
-                android:focusable="true"
+                android:id="@+id/omniboxContainer"
+                android:layout_width="match_parent"
+                android:layout_height="46dp"
+                android:layout_marginHorizontal="10dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_omnibox"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingHorizontal="8dp">
+                android:paddingHorizontal="10dp">
 
                 <ImageView
-                    android:id="@+id/ivShieldIcon"
-                    android:layout_width="16dp"
-                    android:layout_height="16dp"
-                    android:importantForAccessibility="no"
-                    android:src="@drawable/ic_shield" />
+                    android:id="@+id/ivSecurityIcon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_marginEnd="8dp"
+                    android:contentDescription="@string/cd_security"
+                    android:src="@drawable/ic_search"
+                    app:tint="@color/kestrel_on_surface_variant" />
 
+                <EditText
+                    android:id="@+id/etOmnibox"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:background="@android:color/transparent"
+                    android:ellipsize="end"
+                    android:hint="@string/omnibox_hint"
+                    android:imeOptions="actionGo"
+                    android:importantForAutofill="no"
+                    android:inputType="textUri"
+                    android:maxLines="1"
+                    android:selectAllOnFocus="true"
+                    android:singleLine="true"
+                    android:textColor="@color/kestrel_on_surface"
+                    android:textColorHint="@color/kestrel_on_surface_variant"
+                    android:textSize="14sp" />
+
+                <!-- Active Desktop Mode Indicator Chip -->
                 <TextView
-                    android:id="@+id/tvBlockedBadge"
+                    android:id="@+id/tvDesktopChip"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
+                    android:layout_height="24dp"
                     android:layout_marginStart="4dp"
-                    android:fontFamily="sans-serif-medium"
-                    android:text="0"
-                    android:textColor="@color/kestrel_shield_active"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
+                    android:background="@drawable/bg_mode_pill"
+                    android:backgroundTint="@color/kestrel_desktop_bg"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingHorizontal="6dp"
+                    android:text="@string/desktop_badge"
+                    android:textColor="@color/kestrel_desktop_fg"
+                    android:textSize="10sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <!-- Rust Ad-Shield Badge Pill -->
+                <LinearLayout
+                    android:id="@+id/btnAdShield"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_shield_pill"
+                    android:clickable="true"
+                    android:contentDescription="@string/cd_ad_shield"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="8dp">
+
+                    <ImageView
+                        android:id="@+id/ivShieldIcon"
+                        android:layout_width="15dp"
+                        android:layout_height="15dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_shield" />
+
+                    <TextView
+                        android:id="@+id/tvBlockedBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:fontFamily="sans-serif-medium"
+                        android:text="0"
+                        android:textColor="@color/kestrel_shield_active"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <ImageButton
+                    android:id="@+id/btnReload"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:layout_marginStart="2dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/cd_reload"
+                    android:padding="5dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_refresh"
+                    app:tint="@color/kestrel_on_surface" />
             </LinearLayout>
 
-            <ImageButton
-                android:id="@+id/btnReload"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="4dp"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/cd_reload"
-                android:padding="6dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_refresh" />
-        </LinearLayout>
+            <!-- Bottom Thumb Navigation Toolbar -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="6dp">
 
-        <!-- Bottom Thumb Navigation Toolbar -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingHorizontal="8dp">
+                <ImageButton
+                    android:id="@+id/btnBack"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="0.85"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/cd_back"
+                    android:src="@drawable/ic_arrow_back"
+                    app:tint="@color/kestrel_on_surface" />
 
-            <ImageButton
-                android:id="@+id/btnBack"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/cd_back"
-                android:src="@drawable/ic_arrow_back" />
+                <ImageButton
+                    android:id="@+id/btnForward"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="0.85"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/cd_forward"
+                    android:src="@drawable/ic_arrow_forward"
+                    app:tint="@color/kestrel_on_surface" />
 
-            <ImageButton
-                android:id="@+id/btnForward"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/cd_forward"
-                android:src="@drawable/ic_arrow_forward" />
+                <!-- 1-Tap Hybrid Mode Toggle: Web+Shield <-> Lite Rust -->
+                <LinearLayout
+                    android:id="@+id/btnModeToggle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginHorizontal="4dp"
+                    android:background="@drawable/bg_mode_pill"
+                    android:clickable="true"
+                    android:contentDescription="@string/cd_mode_toggle"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
 
-            <ImageButton
-                android:id="@+id/btnHudToggle"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/cd_perf_hud"
-                android:src="@drawable/ic_speed" />
+                    <ImageView
+                        android:id="@+id/ivModeIcon"
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_globe"
+                        app:tint="@color/kestrel_mode_web_fg" />
 
-            <!-- Tab Count Badge Button -->
-            <FrameLayout
-                android:id="@+id/btnTabs"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:clickable="true"
-                android:contentDescription="@string/cd_tabs"
-                android:focusable="true">
+                    <TextView
+                        android:id="@+id/tvModeLabel"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="5dp"
+                        android:text="@string/mode_web_short"
+                        android:textColor="@color/kestrel_mode_web_fg"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
 
-                <TextView
-                    android:id="@+id/tvTabCount"
-                    android:layout_width="24dp"
-                    android:layout_height="24dp"
-                    android:layout_gravity="center"
-                    android:background="@drawable/bg_tab_badge"
-                    android:gravity="center"
-                    android:text="1"
-                    android:textColor="@color/kestrel_on_surface"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-            </FrameLayout>
+                <ImageButton
+                    android:id="@+id/btnHudToggle"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="0.85"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/cd_perf_hud"
+                    android:src="@drawable/ic_speed"
+                    app:tint="@color/kestrel_on_surface" />
 
-            <ImageButton
-                android:id="@+id/btnSettings"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/cd_settings"
-                android:src="@drawable/ic_settings" />
+                <!-- Tab Count Badge Button -->
+                <FrameLayout
+                    android:id="@+id/btnTabs"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="0.85"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:clickable="true"
+                    android:contentDescription="@string/cd_tabs"
+                    android:focusable="true">
+
+                    <TextView
+                        android:id="@+id/tvTabCount"
+                        android:layout_width="24dp"
+                        android:layout_height="24dp"
+                        android:layout_gravity="center"
+                        android:background="@drawable/bg_tab_badge"
+                        android:gravity="center"
+                        android:text="1"
+                        android:textColor="@color/kestrel_on_surface"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </FrameLayout>
+
+                <ImageButton
+                    android:id="@+id/btnSettings"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="0.85"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/cd_settings"
+                    android:src="@drawable/ic_settings"
+                    app:tint="@color/kestrel_on_surface" />
+            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 
-</LinearLayout>
+    <!-- Fullscreen Video Overlay (YouTube / Reddit / HTML5 Fullscreen) -->
+    <FrameLayout
+        android:id="@+id/fullscreenContainer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:visibility="gone" />
+
+</FrameLayout>

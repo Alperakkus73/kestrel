@@ -30,6 +30,11 @@ use crate::dom::{ArenaDom, NodeId, NodeKind};
 pub trait TextMeasurer: Send + Sync {
     /// Returns the advance width in CSS pixels of a single line of text (no newlines).
     fn measure_width(&self, text: &str, font_size: f32, font_weight: u16, monospace: bool) -> f32;
+
+    /// Optional estimate of heap bytes held by this measurer (defaults to `0`).
+    fn estimated_memory_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Fast built-in heuristic text measurer calibrated to sans-serif and monospace mobile fonts.
@@ -241,6 +246,29 @@ pub struct LayoutBox {
     pub children: Vec<LayoutBox>,
 }
 
+impl LayoutBox {
+    /// Estimates heap bytes owned by this `LayoutBox` subtree (text payloads + child vectors).
+    pub fn heap_memory_bytes(&self) -> usize {
+        let mut total = self.text.as_ref().map_or(0, String::capacity)
+            + self.children.capacity() * std::mem::size_of::<LayoutBox>();
+        for child in &self.children {
+            total += child.heap_memory_bytes();
+        }
+        total
+    }
+
+    /// Recursively shrinks child vectors and normalized text strings to fit.
+    pub fn shrink_to_fit(&mut self) {
+        if let Some(ref mut t) = self.text {
+            t.shrink_to_fit();
+        }
+        self.children.shrink_to_fit();
+        for child in &mut self.children {
+            child.shrink_to_fit();
+        }
+    }
+}
+
 /// Complete layout result for a document at a specific [`Viewport`].
 #[derive(Debug, Clone)]
 pub struct LayoutResult {
@@ -256,6 +284,24 @@ impl LayoutResult {
     #[inline]
     pub fn rect_of(&self, node: NodeId) -> Option<Rect> {
         self.node_rects.get(node.index()).copied().flatten()
+    }
+
+    /// Estimates heap + inline RAM usage of this `LayoutResult` in bytes.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            + self.node_rects.capacity() * std::mem::size_of::<Option<Rect>>();
+        if let Some(ref root) = self.root {
+            total += root.heap_memory_bytes();
+        }
+        total
+    }
+
+    /// Shrinks the `node_rects` table and recursive `LayoutBox` tree to fit.
+    pub fn shrink_to_fit(&mut self) {
+        self.node_rects.shrink_to_fit();
+        if let Some(ref mut root) = self.root {
+            root.shrink_to_fit();
+        }
     }
 }
 

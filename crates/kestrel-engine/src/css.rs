@@ -1349,6 +1349,18 @@ impl ComputedStyle {
             ..Self::default()
         }
     }
+
+    /// Estimates extra heap bytes allocated by grid track vectors on this style.
+    pub fn heap_memory_bytes(&self) -> usize {
+        (self.grid_template_columns.capacity() + self.grid_template_rows.capacity())
+            * std::mem::size_of::<GridTrackDef>()
+    }
+
+    /// Shrinks internal track vectors to fit.
+    pub fn shrink_to_fit(&mut self) {
+        self.grid_template_columns.shrink_to_fit();
+        self.grid_template_rows.shrink_to_fit();
+    }
 }
 
 // ============================================================================
@@ -1393,7 +1405,18 @@ static UA_STYLESHEET: OnceLock<Stylesheet> = OnceLock::new();
 
 /// Returns the cached built-in mobile User-Agent stylesheet.
 pub fn user_agent_stylesheet() -> &'static Stylesheet {
-    UA_STYLESHEET.get_or_init(|| parse_stylesheet(UA_MOBILE_CSS))
+    UA_STYLESHEET.get_or_init(|| {
+        let mut sheet = parse_stylesheet(UA_MOBILE_CSS);
+        sheet.shrink_to_fit();
+        sheet
+    })
+}
+
+/// Returns resident bytes of the cached User-Agent stylesheet without forcing initialization.
+pub(crate) fn ua_stylesheet_memory_bytes() -> usize {
+    UA_STYLESHEET
+        .get()
+        .map_or(0, Stylesheet::estimated_memory_bytes)
 }
 
 // ============================================================================
@@ -1410,6 +1433,101 @@ impl StyleTree {
     #[inline]
     pub fn get(&self, id: NodeId) -> &ComputedStyle {
         &self.styles[id.index()]
+    }
+
+    /// Estimates heap + inline RAM usage of this `StyleTree` in bytes.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            + self.styles.capacity() * std::mem::size_of::<ComputedStyle>();
+        for style in &self.styles {
+            total += style.heap_memory_bytes();
+        }
+        total
+    }
+
+    /// Shrinks the computed style table and per-node grid track vectors to fit.
+    pub fn shrink_to_fit(&mut self) {
+        self.styles.shrink_to_fit();
+        for style in &mut self.styles {
+            style.shrink_to_fit();
+        }
+    }
+}
+
+impl Stylesheet {
+    /// Estimates heap + inline RAM usage of this parsed stylesheet in bytes.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + estimate_css_rules_bytes(&self.rules)
+    }
+
+    /// Shrinks rule, selector, and declaration vectors to fit.
+    pub fn shrink_to_fit(&mut self) {
+        shrink_css_rules(&mut self.rules);
+    }
+}
+
+fn estimate_css_rules_bytes(rules: &[CssRule]) -> usize {
+    let mut total = std::mem::size_of_val(rules);
+    for rule in rules {
+        match rule {
+            CssRule::Style(sr) => {
+                total += sr.selectors.capacity() * std::mem::size_of::<ComplexSelector>();
+                for sel in &sr.selectors {
+                    total += sel.parts.capacity() * std::mem::size_of::<CompoundSelector>();
+                    total += sel.combinators.capacity() * std::mem::size_of::<Combinator>();
+                    for part in &sel.parts {
+                        total += part.tag.as_ref().map_or(0, String::capacity);
+                        total += part.id.as_ref().map_or(0, String::capacity);
+                        total += part.classes.capacity() * std::mem::size_of::<String>();
+                        for c in &part.classes {
+                            total += c.capacity();
+                        }
+                        total += part.attrs.capacity() * std::mem::size_of::<AttrSelector>();
+                        for a in &part.attrs {
+                            total += a.name.capacity() + a.value.as_ref().map_or(0, String::capacity);
+                        }
+                        total += part.pseudos.capacity() * std::mem::size_of::<PseudoClass>();
+                    }
+                }
+                total += sr.declarations.capacity() * std::mem::size_of::<Declaration>();
+                for decl in &sr.declarations {
+                    total += decl.name.capacity() + decl.value.capacity();
+                }
+            }
+            CssRule::Media { queries, rules } => {
+                total += queries.capacity() * std::mem::size_of::<MediaQuery>();
+                for q in queries {
+                    total += q.media_type.as_ref().map_or(0, String::capacity);
+                    total += q.features.capacity() * std::mem::size_of::<MediaFeature>();
+                }
+                total += estimate_css_rules_bytes(rules);
+            }
+        }
+    }
+    total
+}
+
+fn shrink_css_rules(rules: &mut Vec<CssRule>) {
+    rules.shrink_to_fit();
+    for rule in rules.iter_mut() {
+        match rule {
+            CssRule::Style(sr) => {
+                sr.selectors.shrink_to_fit();
+                for sel in &mut sr.selectors {
+                    sel.parts.shrink_to_fit();
+                    sel.combinators.shrink_to_fit();
+                }
+                sr.declarations.shrink_to_fit();
+                for decl in &mut sr.declarations {
+                    decl.name.shrink_to_fit();
+                    decl.value.shrink_to_fit();
+                }
+            }
+            CssRule::Media { queries, rules } => {
+                queries.shrink_to_fit();
+                shrink_css_rules(rules);
+            }
+        }
     }
 }
 

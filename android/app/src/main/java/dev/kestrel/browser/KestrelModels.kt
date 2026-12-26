@@ -2,9 +2,174 @@ package dev.kestrel.browser
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.FileReader
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 /**
- * Per-page telemetry mirroring Rust `kestrel_types::PageMetrics`.
+ * Supported global search providers for Kestrel's hybrid Omnibox.
+ */
+enum class SearchProvider(
+    val id: String,
+    val displayName: String,
+    private val searchUrlTemplate: String,
+) {
+    KESTREL("kestrel", "Kestrel Rust Search", ""),
+    DUCKDUCKGO("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+    BRAVE("brave", "Brave Search", "https://search.brave.com/search?q=%s"),
+    MOJEEK("mojeek", "Mojeek", "https://www.mojeek.com/search?q=%s"),
+    STARTPAGE("startpage", "Startpage", "https://www.startpage.com/sp/search?query=%s"),
+    GOOGLE("google", "Google", "https://www.google.com/search?q=%s");
+
+    fun buildQueryUrl(query: String, kestrelEndpoint: String = ""): String {
+        val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
+        if (this == KESTREL) {
+            val base = kestrelEndpoint.trim().trimEnd('/')
+            if (base.startsWith("http://") || base.startsWith("https://")) {
+                return "$base/search?q=$encoded"
+            }
+            return DUCKDUCKGO.buildQueryUrl(query)
+        }
+        return searchUrlTemplate.replace("%s", encoded)
+    }
+
+    companion object {
+        fun fromId(id: String?): SearchProvider =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: DUCKDUCKGO
+    }
+}
+
+/**
+ * Process + Rust hybrid telemetry parsed from `nativeGetTelemetryJson`.
+ */
+data class TelemetrySnapshot(
+    val rssKb: Long = 0L,
+    val rssMb: Double = 0.0,
+    val rustBytes: Long = 0L,
+    val blockedTotal: Long = 0L,
+    val estSavedKb: Long = 0L,
+    val activeTabId: Int = 0,
+    val tabCount: Int = 1,
+    val liteActive: Boolean = false,
+) {
+    val rustKb: Double
+        get() = rustBytes.toDouble() / 1024.0
+
+    val rustMb: Double
+        get() = rustBytes.toDouble() / (1024.0 * 1024.0)
+
+    companion object {
+        fun parse(json: String): TelemetrySnapshot {
+            val procRssKb = ProcessMemoryReader.readVmRssKb()
+            if (json.isBlank()) {
+                return TelemetrySnapshot(
+                    rssKb = procRssKb,
+                    rssMb = procRssKb.toDouble() / 1024.0,
+                )
+            }
+            return try {
+                val obj = JSONObject(json)
+                val parsedRssKb = obj.optLong("rss_kb", 0L).let { if (it > 0L) it else procRssKb }
+                val parsedRssMb = obj.optDouble("rss_mb", -1.0).let {
+                    if (it > 0.0) it else parsedRssKb.toDouble() / 1024.0
+                }
+                TelemetrySnapshot(
+                    rssKb = parsedRssKb,
+                    rssMb = parsedRssMb,
+                    rustBytes = obj.optLong("rust_bytes", 0L),
+                    blockedTotal = obj.optLong("blocked_total", 0L),
+                    estSavedKb = obj.optLong("est_saved_kb", 0L),
+                    activeTabId = obj.optInt("active_tab_id", 0),
+                    tabCount = obj.optInt("tab_count", 1).coerceAtLeast(1),
+                    liteActive = obj.optBoolean("lite_active", false),
+                )
+            } catch (_: Exception) {
+                TelemetrySnapshot(
+                    rssKb = procRssKb,
+                    rssMb = procRssKb.toDouble() / 1024.0,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Omnibox classification + tracking-parameter stripping result parsed from `nativeResolveOmnibox`.
+ */
+data class OmniboxResolution(
+    val action: String = "url",
+    val url: String = "",
+    val query: String = "",
+    val strippedTrackers: Int = 0,
+    val usedKestrelSearch: Boolean = false,
+) {
+    companion object {
+        fun parse(json: String): OmniboxResolution? {
+            if (json.isBlank()) return null
+            return try {
+                val obj = JSONObject(json)
+                val url = obj.optString("url", "")
+                if (url.isBlank()) return null
+                OmniboxResolution(
+                    action = obj.optString("action", "url"),
+                    url = url,
+                    query = obj.optString("query", ""),
+                    strippedTrackers = obj.optInt("stripped_trackers", 0),
+                    usedKestrelSearch = obj.optBoolean("used_kestrel_search", false),
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+/**
+ * Offline local history/bookmark autocomplete item parsed from `nativeSearchLocalJson`.
+ */
+data class LocalSearchSuggestion(
+    val url: String,
+    val title: String,
+    val visitCount: Int = 1,
+    val isBookmark: Boolean = false,
+) {
+    companion object {
+        fun parseList(json: String): List<LocalSearchSuggestion> {
+            if (json.isBlank()) return emptyList()
+            return try {
+                val trimmed = json.trim()
+                val arr = if (trimmed.startsWith("[")) {
+                    JSONArray(trimmed)
+                } else {
+                    JSONObject(trimmed).optJSONArray("results")
+                        ?: JSONObject(trimmed).optJSONArray("items")
+                        ?: JSONArray()
+                }
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val url = obj.optString("url", "")
+                        if (url.isBlank()) continue
+                        add(
+                            LocalSearchSuggestion(
+                                url = url,
+                                title = obj.optString("title", "").ifBlank { url },
+                                visitCount = obj.optInt("visit_count", obj.optInt("visits", 1)),
+                                isBookmark = obj.optBoolean("is_bookmark", false),
+                            ),
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+}
+
+/**
+ * Per-page telemetry mirroring Rust `kestrel_types::PageMetrics` (used in Ultra-Lite Pure-Rust mode).
  */
 data class PageMetrics(
     val fetchMs: Double = 0.0,
@@ -45,8 +210,7 @@ data class PageMetrics(
 }
 
 /**
- * Structured result parsed from JSON returned by `nativeNavigate` and `nativeReload`
- * (mirrors `kestrel_types::NavigationResult`), as well as `nativeTap` (`kestrel_types::TapResult`).
+ * Structured result parsed from JSON returned by `nativeLiteNavigate` and `nativeLiteTap`.
  */
 data class NavigationResult(
     val ok: Boolean = true,
@@ -70,8 +234,6 @@ data class NavigationResult(
             }
             return try {
                 val root = JSONObject(json)
-                // Support both `kestrel_types::TapResult` (`hit_link`, `navigated`, `navigation`)
-                // and `kestrel_types::NavigationResult` (`final_url`, `title`, `status_code`, `metrics`, `error`).
                 val nestedNav = root.optJSONObject("navigation")
                 val target = nestedNav ?: root
                 val metricsObj = target.optJSONObject("metrics") ?: root.optJSONObject("metrics") ?: target
@@ -139,59 +301,42 @@ data class NavigationResult(
 }
 
 /**
- * Telemetry & state snapshot parsed from `nativeGetMetricsJson`.
- * Accepts both bare `kestrel_types::PageMetrics` JSON and enriched envelope JSON.
+ * Zero-copy DirectByteBuffer render response parsed from `nativeLiteRenderIntoBuffer`.
  */
-data class EngineMetricsSnapshot(
-    val title: String = "",
-    val url: String = "",
+data class LiteRenderResult(
+    val ok: Boolean = false,
     val width: Int = 0,
     val height: Int = 0,
-    val scrollX: Float = 0f,
-    val scrollY: Float = 0f,
-    val canGoBack: Boolean? = null,
-    val canGoForward: Boolean? = null,
-    val adBlockEnabled: Boolean? = null,
-    val activeTabId: Int? = null,
-    val tabCount: Int? = null,
     val metrics: PageMetrics = PageMetrics(),
 ) {
     companion object {
-        fun parse(json: String): EngineMetricsSnapshot {
-            if (json.isBlank()) return EngineMetricsSnapshot()
+        fun parse(json: String): LiteRenderResult {
+            if (json.isBlank()) return LiteRenderResult()
             return try {
                 val obj = JSONObject(json)
-                val metricsObj = obj.optJSONObject("metrics") ?: obj
-                val resolvedUrl = obj.optString("final_url").ifEmpty { obj.optString("url", "") }
-                EngineMetricsSnapshot(
-                    title = obj.optString("title", ""),
-                    url = resolvedUrl,
+                LiteRenderResult(
+                    ok = obj.optBoolean("ok", false),
                     width = obj.optInt("width", 0),
                     height = obj.optInt("height", 0),
-                    scrollX = obj.optDouble("scroll_x", 0.0).toFloat(),
-                    scrollY = obj.optDouble("scroll_y", 0.0).toFloat(),
-                    canGoBack = if (obj.has("can_go_back")) obj.optBoolean("can_go_back") else null,
-                    canGoForward = if (obj.has("can_go_forward")) obj.optBoolean("can_go_forward") else null,
-                    adBlockEnabled = if (obj.has("ad_block_enabled")) obj.optBoolean("ad_block_enabled") else null,
-                    activeTabId = if (obj.has("active_tab_id")) obj.optInt("active_tab_id") else null,
-                    tabCount = if (obj.has("tab_count")) obj.optInt("tab_count") else null,
-                    metrics = PageMetrics.fromJson(metricsObj),
+                    metrics = PageMetrics.fromJson(obj.optJSONObject("metrics") ?: obj),
                 )
             } catch (_: Exception) {
-                EngineMetricsSnapshot()
+                LiteRenderResult()
             }
         }
     }
 }
 
 /**
- * Tab descriptor item mirroring Rust `kestrel_types::TabSummary` (`nativeListTabsJson`).
+ * Tab descriptor item mirroring Rust `nativeListTabsJson` + local hibernation state.
  */
 data class TabInfo(
     val id: Int,
     val title: String,
     val url: String,
     val isActive: Boolean,
+    val liteMode: Boolean = false,
+    val isHibernated: Boolean = false,
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val blockedRequests: Int = 0,
@@ -215,6 +360,8 @@ data class TabInfo(
                                 title = obj.optString("title").ifBlank { "Kestrel Start" },
                                 url = obj.optString("url", "kestrel://start"),
                                 isActive = obj.optBoolean("active", obj.optBoolean("is_active", false)),
+                                liteMode = obj.optBoolean("lite_mode", obj.optBoolean("liteMode", false)),
+                                isHibernated = obj.optBoolean("hibernated", false),
                                 canGoBack = obj.optBoolean("can_go_back", false),
                                 canGoForward = obj.optBoolean("can_go_forward", false),
                                 blockedRequests = obj.optInt("blocked_requests", 0),
@@ -225,6 +372,30 @@ data class TabInfo(
             } catch (_: Exception) {
                 emptyList()
             }
+        }
+    }
+}
+
+/**
+ * Lightweight zero-dependency reader for the process's real Linux `VmRSS` from `/proc/self/status`.
+ */
+object ProcessMemoryReader {
+    fun readVmRssKb(): Long {
+        return try {
+            BufferedReader(FileReader("/proc/self/status")).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val current = line ?: continue
+                    if (current.startsWith("VmRSS:")) {
+                        val parts = current.substringAfter("VmRSS:").trim().split(Regex("\\s+"))
+                        val kb = parts.firstOrNull()?.toLongOrNull()
+                        if (kb != null) return kb
+                    }
+                }
+                0L
+            }
+        } catch (_: Exception) {
+            0L
         }
     }
 }

@@ -14,8 +14,11 @@ use kestrel_types::{ImageData, KestrelError, KestrelResult};
 use lru::LruCache;
 use tracing::trace;
 
-/// Default decoded-image RAM budget for mobile devices (24 MiB).
+/// Default decoded-image RAM budget for standard devices (24 MiB).
 pub const DEFAULT_IMAGE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+/// Low-RAM mobile decoded-image budget (8 MiB).
+pub const MOBILE_IMAGE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Hard decode safety limits to guard mobile RAM against decompression bombs.
 const MAX_DECODE_DIMENSION: u32 = 16_384;
@@ -36,7 +39,7 @@ pub struct ImageCacheStats {
 
 /// Byte-budgeted LRU cache and pure-Rust decoder for web images.
 pub struct ImageCache {
-    entries: LruCache<String, ImageData, RandomState>,
+    entries: Option<LruCache<String, ImageData, RandomState>>,
     current_bytes: usize,
     max_bytes: usize,
     hits: u64,
@@ -48,9 +51,10 @@ pub struct ImageCache {
 
 impl ImageCache {
     /// Creates a new `ImageCache` with the given maximum decoded RGBA byte budget.
+    /// Allocates **0 heap bytes** until the first image is inserted.
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            entries: LruCache::unbounded_with_hasher(RandomState::default()),
+            entries: None,
             current_bytes: 0,
             max_bytes,
             hits: 0,
@@ -59,6 +63,12 @@ impl ImageCache {
             decoded_count: 0,
             downscaled_count: 0,
         }
+    }
+
+    #[inline]
+    fn entries_mut(&mut self) -> &mut LruCache<String, ImageData, RandomState> {
+        self.entries
+            .get_or_insert_with(|| LruCache::unbounded_with_hasher(RandomState::default()))
     }
 
     /// Decodes encoded PNG, JPEG, WebP, GIF, ICO, or BMP bytes into premultiplied
@@ -141,7 +151,7 @@ impl ImageCache {
         max_width: Option<u32>,
     ) -> KestrelResult<ImageData> {
         let key_str = key.into();
-        if let Some(existing) = self.entries.get(&key_str) {
+        if let Some(existing) = self.entries.as_mut().and_then(|e| e.get(&key_str)) {
             self.hits += 1;
             return Ok(existing.clone());
         }
@@ -165,9 +175,14 @@ impl ImageCache {
         bytes: &[u8],
         max_width: Option<u32>,
     ) -> KestrelResult<&ImageData> {
-        if self.entries.contains(key) {
+        if self.entries.as_ref().is_some_and(|e| e.contains(key)) {
             self.hits += 1;
-            return Ok(self.entries.get(key).expect("checked contains above"));
+            return Ok(self
+                .entries
+                .as_mut()
+                .expect("checked is_some above")
+                .get(key)
+                .expect("checked contains above"));
         }
         self.misses += 1;
         let (img, downscaled) = Self::decode_bytes_internal(bytes, max_width)?;
@@ -183,7 +198,12 @@ impl ImageCache {
             )));
         }
         self.insert(key.to_string(), img);
-        Ok(self.entries.get(key).expect("just inserted into cache"))
+        Ok(self
+            .entries
+            .as_mut()
+            .expect("inserted above")
+            .get(key)
+            .expect("just inserted into cache"))
     }
 
     /// Inserts an already-decoded [`ImageData`] into the cache, evicting least-recently-used
@@ -195,7 +215,7 @@ impl ImageCache {
         let entry_bytes = image.rgba.len();
 
         // Remove any prior entry for the same key before checking budget.
-        if let Some(prev) = self.entries.pop(&key) {
+        if let Some(prev) = self.entries.as_mut().and_then(|e| e.pop(&key)) {
             self.current_bytes = self.current_bytes.saturating_sub(prev.rgba.len());
         }
 
@@ -209,23 +229,29 @@ impl ImageCache {
             return false;
         }
 
-        while self.current_bytes + entry_bytes > self.max_bytes {
-            if let Some((_evicted_key, evicted_img)) = self.entries.pop_lru() {
-                self.current_bytes = self.current_bytes.saturating_sub(evicted_img.rgba.len());
-                self.evictions += 1;
+        let max_bytes = self.max_bytes;
+        let mut cur_bytes = self.current_bytes;
+        let mut evictions = self.evictions;
+        let entries = self.entries_mut();
+
+        while cur_bytes + entry_bytes > max_bytes {
+            if let Some((_evicted_key, evicted_img)) = entries.pop_lru() {
+                cur_bytes = cur_bytes.saturating_sub(evicted_img.rgba.len());
+                evictions += 1;
             } else {
                 break;
             }
         }
 
-        self.entries.put(key, image);
-        self.current_bytes += entry_bytes;
+        entries.put(key, image);
+        self.current_bytes = cur_bytes + entry_bytes;
+        self.evictions = evictions;
         true
     }
 
     /// Looks up a cached image by key, promoting it to most-recently-used.
     pub fn get(&mut self, key: &str) -> Option<&ImageData> {
-        match self.entries.get(key) {
+        match self.entries.as_mut().and_then(|e| e.get(key)) {
             Some(img) => {
                 self.hits += 1;
                 Some(img)
@@ -239,24 +265,25 @@ impl ImageCache {
 
     /// Looks up a cached image without mutating LRU recency or hit/miss stats.
     pub fn peek(&self, key: &str) -> Option<&ImageData> {
-        self.entries.peek(key)
+        self.entries.as_ref()?.peek(key)
     }
 
     /// Returns `true` if `key` is currently resident in the cache.
     pub fn contains(&self, key: &str) -> bool {
-        self.entries.contains(key)
+        self.entries.as_ref().is_some_and(|e| e.contains(key))
     }
 
     /// Removes an entry by key and frees its pixel memory from the budget.
     pub fn remove(&mut self, key: &str) -> Option<ImageData> {
-        let removed = self.entries.pop(key)?;
+        let removed = self.entries.as_mut()?.pop(key)?;
         self.current_bytes = self.current_bytes.saturating_sub(removed.rgba.len());
         Some(removed)
     }
 
-    /// Clears all cached decoded images and resets resident bytes to 0.
+    /// Clears and deallocates all cached decoded images and backing LRU storage,
+    /// resetting resident bytes to 0.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.entries = None;
         self.current_bytes = 0;
     }
 
@@ -264,12 +291,17 @@ impl ImageCache {
     /// least-recently-used entries until `current_bytes() <= max_bytes`.
     pub fn set_max_bytes(&mut self, max_bytes: usize) {
         self.max_bytes = max_bytes;
-        while self.current_bytes > self.max_bytes {
-            if let Some((_k, evicted)) = self.entries.pop_lru() {
-                self.current_bytes = self.current_bytes.saturating_sub(evicted.rgba.len());
-                self.evictions += 1;
-            } else {
-                break;
+        if let Some(entries) = self.entries.as_mut() {
+            while self.current_bytes > self.max_bytes {
+                if let Some((_k, evicted)) = entries.pop_lru() {
+                    self.current_bytes = self.current_bytes.saturating_sub(evicted.rgba.len());
+                    self.evictions += 1;
+                } else {
+                    break;
+                }
+            }
+            if entries.is_empty() {
+                self.entries = None;
             }
         }
     }
@@ -286,12 +318,12 @@ impl ImageCache {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.as_ref().map_or(0, LruCache::len)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     pub fn stats(&self) -> ImageCacheStats {
@@ -301,7 +333,7 @@ impl ImageCache {
             evictions: self.evictions,
             decoded_count: self.decoded_count,
             downscaled_count: self.downscaled_count,
-            entry_count: self.entries.len(),
+            entry_count: self.len(),
             current_bytes: self.current_bytes,
             max_bytes: self.max_bytes,
         }

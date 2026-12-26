@@ -912,3 +912,141 @@ fn serp_snippet_strips_bold_highlights_and_blocks_xss() {
         "escaped <script> must never execute"
     );
 }
+
+#[test]
+fn arena_dom_shrink_to_fit_eliminates_spare_capacity() {
+    // 1. Automatically called after parse_html on a multi-hundred node page.
+    let mut html = String::from("<!DOCTYPE html><html><body><div>");
+    for i in 0..180 {
+        html.push_str(&format!("<p id=\"p{i}\" class=\"item\">Paragraph {i}</p>"));
+    }
+    html.push_str("</div></body></html>");
+
+    let parsed = ArenaDom::parse_html(&html);
+    assert_eq!(
+        parsed.spare_node_capacity(),
+        0,
+        "parse_html must auto-shrink ArenaDom node arena (len={}, cap={})",
+        parsed.node_count(),
+        parsed.nodes_capacity()
+    );
+
+    // 2. Manual DOM construction starts with over-allocated capacity (64 slots + growth).
+    let mut manual = ArenaDom::new();
+    let root = manual.document();
+    for i in 0..10 {
+        let el = manual.create_element("div");
+        manual.set_attribute(el, "data-idx", &format!("{i}"));
+        let txt = manual.create_text(format!("Node {i}"));
+        manual.append_child(el, txt);
+        manual.append_child(root, el);
+    }
+    assert!(
+        manual.spare_node_capacity() > 0,
+        "manual ArenaDom should have spare capacity before shrink_to_fit"
+    );
+    let mem_before = manual.estimated_memory_bytes();
+    manual.shrink_to_fit();
+    let mem_after = manual.estimated_memory_bytes();
+
+    assert_eq!(manual.spare_node_capacity(), 0);
+    assert_eq!(manual.nodes_capacity(), manual.node_count());
+    assert!(
+        mem_after < mem_before,
+        "shrink_to_fit must reduce estimated bytes (before={mem_before}, after={mem_after})"
+    );
+}
+
+#[test]
+fn engine_page_hibernate_js_and_trim_memory_preserve_display_list_and_reclaim_ram() {
+    let html = r##"<!DOCTYPE html>
+    <html>
+    <head>
+        <title>Hibernate Test</title>
+        <style>
+            body { margin: 0; padding: 12px; }
+            .card { display: block; padding: 10px; background: #f8fafc; border-radius: 8px; }
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <h1 id="title">Before</h1>
+            <a href="https://kestrel.dev/docs">Read Docs</a>
+            <p id="status">Loading...</p>
+        </div>
+        <script>
+            document.getElementById("title").textContent = "Hydrated By Boa";
+            document.getElementById("status").textContent = "Ready";
+            console.log("hydrated");
+        </script>
+    </body>
+    </html>"##;
+
+    let engine = BrowserEngine::new();
+    assert!(engine.estimated_memory_bytes() > 0);
+    assert!(
+        engine.estimated_memory_bytes() < 256 * 1024,
+        "BrowserEngine baseline should stay lean, got {} bytes",
+        engine.estimated_memory_bytes()
+    );
+
+    let vp = Viewport::new(390, 844, 2.0);
+    let mut page = engine.load_html("https://hibernate.test/", html, &[], &[], vp);
+
+    assert!(page.has_active_js(), "scripted page should have active Boa handle");
+    assert!(page.js_errors.is_empty());
+
+    let display_list_before = page.display_list.clone();
+    let hitboxes_before = page.hitboxes().to_vec();
+    let mem_active = page.estimated_memory_bytes();
+    let dom_style_layout_floor = page.dom().estimated_memory_bytes()
+        + page.style_tree().estimated_memory_bytes()
+        + page.layout_result().estimated_memory_bytes();
+    assert!(
+        mem_active > dom_style_layout_floor,
+        "EnginePage::estimated_memory_bytes must include DOM + style + layout + display list + JS"
+    );
+
+    // Hibernate JS -> drops Boa handle while keeping DisplayList, DOM, and hitboxes 100% intact!
+    page.hibernate_js();
+    assert!(!page.has_active_js(), "hibernate_js must drop JsPageHandle");
+    assert_eq!(page.display_list, display_list_before);
+    assert_eq!(page.hitboxes(), hitboxes_before.as_slice());
+    assert_eq!(
+        page.dom()
+            .text_content(page.dom().get_element_by_id("title").unwrap()),
+        "Hydrated By Boa"
+    );
+
+    let mem_hibernated = page.estimated_memory_bytes();
+    assert!(
+        mem_hibernated < mem_active,
+        "hibernating JS must reduce estimated memory (active={mem_active}, hibernated={mem_hibernated})"
+    );
+    assert_eq!(page.metrics.estimated_memory_bytes as usize, mem_hibernated);
+
+    // trim_memory shrinks DOM, style, layout, and display-list vectors without losing layout/paint.
+    page.trim_memory();
+    assert!(!page.has_active_js());
+    assert_eq!(page.dom().spare_node_capacity(), 0);
+    assert_eq!(
+        page.display_list.commands.capacity(),
+        page.display_list.commands.len()
+    );
+    assert_eq!(page.display_list, display_list_before);
+    let mem_trimmed = page.estimated_memory_bytes();
+    assert!(mem_trimmed <= mem_hibernated);
+    assert!(
+        mem_trimmed >= page.dom().estimated_memory_bytes()
+            + page.style_tree().estimated_memory_bytes()
+            + page.layout_result().estimated_memory_bytes(),
+        "estimated_memory_bytes must include DOM + style + layout + display list"
+    );
+
+    // Re-evaluating JS on a hibernated page transparently respawns Boa and works cleanly!
+    let val = page.eval_js("10 + 32").expect("eval_js after hibernate");
+    assert_eq!(val, "42");
+    assert!(page.has_active_js());
+    page.hibernate_js();
+    assert!(!page.has_active_js());
+}

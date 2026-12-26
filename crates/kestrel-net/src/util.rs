@@ -29,23 +29,29 @@ pub(crate) struct UrlSlice<'a> {
 /// Extracts `(host, path_and_query)` from a URL string without heap allocation.
 #[inline]
 pub(crate) fn extract_url_slice(url: &str) -> Option<UrlSlice<'_>> {
-    let bytes = url.as_bytes();
-    let after_scheme = if let Some(idx) = find_bytes(bytes, b"://") {
-        &url[idx + 3..]
+    let after_scheme = if let Some(rest) = url.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        rest
     } else if let Some(rest) = url.strip_prefix("//") {
         rest
     } else {
-        // Reject non-network schemes like data:, blob:, javascript:, about:
-        if let Some(colon) = memchr_byte(bytes, b':') {
-            let prefix = &url[..colon];
-            if prefix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
-            {
-                return None;
+        let bytes = url.as_bytes();
+        if let Some(idx) = find_bytes(bytes, b"://") {
+            &url[idx + 3..]
+        } else {
+            // Reject non-network schemes like data:, blob:, javascript:, about:
+            if let Some(colon) = memchr_byte(bytes, b':') {
+                let prefix = &url[..colon];
+                if prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+                {
+                    return None;
+                }
             }
+            url
         }
-        url
     };
 
     if after_scheme.is_empty() {
@@ -292,6 +298,21 @@ pub(crate) fn is_same_site_hosts(host_a: &str, host_b: &str) -> bool {
     let reg_a = registrable_domain(a);
     let reg_b = registrable_domain(b);
     !reg_a.is_empty() && reg_a.eq_ignore_ascii_case(reg_b)
+}
+
+/// Returns `true` if `host` equals `suffix` or is a subdomain of `suffix` (case-insensitive, zero allocation).
+#[inline]
+pub(crate) fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    let s = suffix.trim_end_matches('.');
+    if s.is_empty() || h.len() < s.len() {
+        return false;
+    }
+    let tail = &h[h.len() - s.len()..];
+    if !tail.eq_ignore_ascii_case(s) {
+        return false;
+    }
+    h.len() == s.len() || h.as_bytes()[h.len() - s.len() - 1] == b'.'
 }
 
 /// Parses an RFC 7231 / RFC 6265 HTTP date into Unix epoch seconds.

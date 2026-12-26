@@ -1,63 +1,158 @@
-//! Memory telemetry (`/proc/self/status` VmRSS + engine/renderer breakdowns) and
-//! Kotlin-compatible JSON envelopes mirroring `dev.kestrel.browser.KestrelModels`.
+//! Memory telemetry (`/proc/self/status` VmRSS + hybrid Rust breakdown) and
+//! Kotlin-compatible JSON envelopes matching `dev.kestrel.browser.KestrelModels` byte-for-byte.
 
-use kestrel_types::{NavigationResult, PageMetrics, TabSummary, TapResult};
+use kestrel_types::{NavigationResult, PageMetrics, TapResult};
 use serde::{Deserialize, Serialize};
 
-/// Real-time memory footprint breakdown across DOM, renderer, font measurer, and OS RSS.
+/// Real-time memory footprint breakdown across idle hybrid subsystems, optional Lite pipeline,
+/// and OS process `VmRSS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MemoryBreakdown {
-    /// Sum of Arena DOM + style tree + DisplayList bytes across open tabs.
-    pub dom_bytes: u64,
-    /// Renderer framebuffer + clip mask + font/glyph cache + decoded image cache bytes.
-    pub renderer_bytes: u64,
-    /// Dedicated layout text measurer font tables.
-    pub measurer_bytes: u64,
-    /// Combined Kestrel engine heap estimate (`dom + renderer + measurer`).
-    pub engine_bytes: u64,
+    /// Compiled `AdBlockEngine` domain trie + Aho-Corasick pattern automaton bytes.
+    pub adblock_bytes: u64,
+    /// `CosmeticFilterEngine` bytes (built-in static selectors + optional custom rules).
+    pub cosmetic_bytes: u64,
+    /// Bounded local visit history store bytes.
+    pub history_bytes: u64,
+    /// Lightweight tab metadata table bytes (~1 KiB/tab).
+    pub tabs_bytes: u64,
+    /// Optional pure-Rust Ultra-Lite pipeline bytes (`0` when Lite is inactive/released).
+    pub lite_bytes: u64,
+    /// Total estimated Rust heap across all active Kestrel subsystems.
+    pub rust_bytes: u64,
     /// Live OS process resident set size (`VmRSS` from `/proc/self/status`), or `0` if unavailable.
     pub process_rss_bytes: u64,
-    /// Combined non-double-counted headline footprint (`max(process_rss_bytes, engine_bytes)`).
-    pub reported_bytes: u64,
 }
 
 impl MemoryBreakdown {
-    pub fn compute(dom_bytes: usize, renderer_bytes: usize, measurer_bytes: usize) -> Self {
-        let dom = dom_bytes as u64;
-        let renderer = renderer_bytes as u64;
-        let measurer = measurer_bytes as u64;
-        let engine = dom.saturating_add(renderer).saturating_add(measurer);
+    pub fn compute(
+        adblock_bytes: usize,
+        cosmetic_bytes: usize,
+        history_bytes: usize,
+        tabs_bytes: usize,
+        lite_bytes: usize,
+    ) -> Self {
+        let ab = adblock_bytes as u64;
+        let cos = cosmetic_bytes as u64;
+        let hist = history_bytes as u64;
+        let tabs = tabs_bytes as u64;
+        let lite = lite_bytes as u64;
+        let rust = ab
+            .saturating_add(cos)
+            .saturating_add(hist)
+            .saturating_add(tabs)
+            .saturating_add(lite);
         let rss = process_rss_bytes().unwrap_or(0);
-        let reported = if rss > 0 { rss.max(engine) } else { engine };
         Self {
-            dom_bytes: dom,
-            renderer_bytes: renderer,
-            measurer_bytes: measurer,
-            engine_bytes: engine,
+            adblock_bytes: ab,
+            cosmetic_bytes: cos,
+            history_bytes: hist,
+            tabs_bytes: tabs,
+            lite_bytes: lite,
+            rust_bytes: rust,
             process_rss_bytes: rss,
-            reported_bytes: reported,
         }
     }
 }
 
-/// Reads the live resident set size (`VmRSS`) in bytes from `/proc/self/status` on Linux/Android.
-pub fn process_rss_bytes() -> Option<u64> {
+/// Reads the live resident set size (`VmRSS`) in KiB from `/proc/self/status` on Linux/Android.
+pub fn process_rss_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    parse_vm_rss_bytes(&status)
+    parse_vm_rss_kb(&status)
 }
 
-/// Parses a `VmRSS:` line (in kB) from `/proc/self/status` content into bytes.
-pub(crate) fn parse_vm_rss_bytes(proc_status: &str) -> Option<u64> {
+/// Reads the live resident set size (`VmRSS`) in bytes from `/proc/self/status` on Linux/Android.
+pub fn process_rss_bytes() -> Option<u64> {
+    process_rss_kb().and_then(|kb| kb.checked_mul(1024))
+}
+
+/// Parses a `VmRSS:` line (in kB) from `/proc/self/status` content into KiB.
+pub(crate) fn parse_vm_rss_kb(proc_status: &str) -> Option<u64> {
     for line in proc_status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return kb.checked_mul(1024);
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
         }
     }
     None
 }
 
-/// JSON envelope returned by `nativeNavigate` and `nativeReload`.
+/// Process + Rust hybrid telemetry snapshot returned by `nativeGetTelemetryJson`.
+///
+/// Field names match `dev.kestrel.browser.TelemetrySnapshot.parse` byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySnapshotJson {
+    pub rss_kb: u64,
+    pub rss_mb: f64,
+    pub rust_bytes: u64,
+    pub blocked_total: u64,
+    pub est_saved_kb: u64,
+    pub active_tab_id: u32,
+    pub tab_count: usize,
+    pub lite_active: bool,
+    // Granular subsystem breakdown for diagnostics and Rust unit tests
+    pub adblock_bytes: u64,
+    pub cosmetic_bytes: u64,
+    pub history_bytes: u64,
+    pub tabs_bytes: u64,
+    pub lite_bytes: u64,
+    pub ad_block_enabled: bool,
+}
+
+/// Omnibox classification + tracking-parameter stripping JSON returned by `nativeResolveOmnibox`.
+///
+/// Field names match `dev.kestrel.browser.OmniboxResolution.parse` byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmniboxResolutionJson {
+    /// `"internal"` | `"url"` | `"search"`
+    pub action: String,
+    pub url: String,
+    pub query: String,
+    pub stripped_trackers: usize,
+    pub used_kestrel_search: bool,
+}
+
+/// Tab descriptor serialized in `nativeListTabsJson`.
+///
+/// Field names match `dev.kestrel.browser.TabInfo.parseList` byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabMetaJson {
+    pub id: u32,
+    pub url: String,
+    pub title: String,
+    pub lite_mode: bool,
+    pub active: bool,
+    pub hibernated: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub blocked_requests: u32,
+}
+
+/// Zero-copy direct-buffer render result returned by `nativeLiteRenderIntoBuffer`.
+///
+/// Field names match `dev.kestrel.browser.LiteRenderResult.parse` byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiteRenderResultJson {
+    pub ok: bool,
+    pub width: u32,
+    pub height: u32,
+    pub metrics: PageMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl LiteRenderResultJson {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            width: 0,
+            height: 0,
+            metrics: PageMetrics::default(),
+            error: Some(message.into()),
+        }
+    }
+}
+
+/// JSON envelope returned by `nativeLiteNavigate`.
 ///
 /// Flattens [`kestrel_types::NavigationResult`] so callers can deserialize either
 /// `kestrel_types::NavigationResult` or Android `KestrelModels.NavigationResult`.
@@ -94,7 +189,7 @@ impl NavigationEnvelope {
     }
 }
 
-/// JSON envelope returned by `nativeTap`.
+/// JSON envelope returned by `nativeLiteTap`.
 ///
 /// Flattens [`kestrel_types::TapResult`] so callers can deserialize either
 /// `kestrel_types::TapResult` or Android `KestrelModels.NavigationResult`.
@@ -137,40 +232,6 @@ impl TapEnvelope {
     }
 }
 
-/// Enriched session telemetry snapshot returned by `nativeGetMetricsJson`.
-///
-/// Matches `dev.kestrel.browser.EngineMetricsSnapshot.parse` while embedding full
-/// [`kestrel_types::PageMetrics`] and granular RAM breakdown fields.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionMetricsSnapshot {
-    pub title: String,
-    pub final_url: String,
-    pub width: u32,
-    pub height: u32,
-    pub scroll_x: f32,
-    pub scroll_y: f32,
-    pub can_go_back: bool,
-    pub can_go_forward: bool,
-    pub ad_block_enabled: bool,
-    pub active_tab_id: u32,
-    pub tab_count: usize,
-    pub dom_memory_bytes: u64,
-    pub renderer_memory_bytes: u64,
-    pub engine_memory_bytes: u64,
-    pub process_rss_bytes: u64,
-    pub metrics: PageMetrics,
-}
-
-/// Tab descriptor serialized in `nativeListTabsJson`.
-///
-/// Flattens [`kestrel_types::TabSummary`] and adds `blocked_requests` for Android's `TabInfo`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TabEntryJson {
-    #[serde(flatten)]
-    pub summary: TabSummary,
-    pub blocked_requests: u32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,16 +239,18 @@ mod tests {
     #[test]
     fn parses_linux_proc_status_vm_rss() {
         let sample = "Name:\tkestrel\nVmPeak:\t  123456 kB\nVmRSS:\t   18432 kB\nThreads:\t2\n";
-        assert_eq!(parse_vm_rss_bytes(sample), Some(18_432 * 1024));
-        assert_eq!(parse_vm_rss_bytes("Name:\tkestrel\n"), None);
+        assert_eq!(parse_vm_rss_kb(sample), Some(18_432));
+        assert_eq!(parse_vm_rss_kb("Name:\tkestrel\n"), None);
     }
 
     #[test]
     fn live_process_rss_is_positive_on_linux() {
         #[cfg(target_os = "linux")]
         {
-            let rss = process_rss_bytes().expect("VmRSS available on Linux");
-            assert!(rss > 0);
+            let rss_kb = process_rss_kb().expect("VmRSS available on Linux");
+            assert!(rss_kb > 0);
+            let rss_bytes = process_rss_bytes().expect("VmRSS bytes available on Linux");
+            assert!(rss_bytes >= rss_kb * 1024 - 1024 * 1024);
         }
     }
 }

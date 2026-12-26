@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
 use ahash::AHashMap;
@@ -1689,7 +1689,7 @@ fn native_storage_clear(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResu
 }
 
 // ============================================================================
-// Send + Sync Per-Page JS Handle (Single Process-Wide Lazy JS Worker Thread)
+// Send + Sync Per-Page JS Handle (Demand-Spawned Auto-Reaping JS Worker Thread)
 // ============================================================================
 
 enum JsWorkerCmd {
@@ -1718,88 +1718,138 @@ enum JsWorkerCmd {
     },
     Destroy {
         id: u64,
+        reply: mpsc::SyncSender<()>,
     },
+    Shutdown,
 }
 
-static JS_WORKER_TX: OnceLock<mpsc::Sender<JsWorkerCmd>> = OnceLock::new();
-static NEXT_JS_PAGE_ID: AtomicU64 = AtomicU64::new(1);
+struct JsWorker {
+    generation: u64,
+    tx: mpsc::Sender<JsWorkerCmd>,
+    join: Option<std::thread::JoinHandle<()>>,
+    active_pages: usize,
+}
 
-fn js_worker_sender() -> &'static mpsc::Sender<JsWorkerCmd> {
-    JS_WORKER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<JsWorkerCmd>();
-        std::thread::Builder::new()
-            .name("kestrel-js-worker".to_owned())
-            .spawn(move || {
-                let mut pages: HashMap<u64, JsRuntime> = HashMap::new();
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        JsWorkerCmd::Create {
-                            id,
-                            url,
-                            viewport,
-                            config,
-                            reply,
-                        } => {
-                            pages.insert(id, JsRuntime::new(&url, viewport, config));
-                            let _ = reply.send(());
-                        }
-                        JsWorkerCmd::SetViewport { id, viewport } => {
-                            if let Some(rt) = pages.get_mut(&id) {
-                                rt.set_viewport(viewport);
-                            }
-                        }
-                        JsWorkerCmd::EvalScripts {
-                            id,
-                            mut dom,
-                            scripts,
-                            reply,
-                        } => {
-                            let report = if let Some(rt) = pages.get_mut(&id) {
-                                let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
-                                rt.eval_scripts(&mut dom, &refs)
-                            } else {
-                                JsExecReport::default()
-                            };
-                            let _ = reply.send((dom, report));
-                        }
-                        JsWorkerCmd::DispatchClick {
-                            id,
-                            mut dom,
-                            target,
-                            reply,
-                        } => {
-                            let report = if let Some(rt) = pages.get_mut(&id) {
-                                rt.dispatch_click(&mut dom, target)
-                            } else {
-                                JsExecReport::default()
-                            };
-                            let _ = reply.send((dom, report));
-                        }
-                        JsWorkerCmd::Destroy { id } => {
-                            pages.remove(&id);
+static JS_WORKER: Mutex<Option<JsWorker>> = Mutex::new(None);
+static NEXT_JS_PAGE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_JS_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn spawn_js_worker() -> JsWorker {
+    let generation = NEXT_JS_WORKER_GEN.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel::<JsWorkerCmd>();
+    let join = std::thread::Builder::new()
+        .name("kestrel-js-worker".to_owned())
+        .spawn(move || {
+            let mut pages: HashMap<u64, JsRuntime> = HashMap::new();
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    JsWorkerCmd::Create {
+                        id,
+                        url,
+                        viewport,
+                        config,
+                        reply,
+                    } => {
+                        pages.insert(id, JsRuntime::new(&url, viewport, config));
+                        let _ = reply.send(());
+                    }
+                    JsWorkerCmd::SetViewport { id, viewport } => {
+                        if let Some(rt) = pages.get_mut(&id) {
+                            rt.set_viewport(viewport);
                         }
                     }
+                    JsWorkerCmd::EvalScripts {
+                        id,
+                        mut dom,
+                        scripts,
+                        reply,
+                    } => {
+                        let report = if let Some(rt) = pages.get_mut(&id) {
+                            let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
+                            rt.eval_scripts(&mut dom, &refs)
+                        } else {
+                            JsExecReport::default()
+                        };
+                        let _ = reply.send((dom, report));
+                    }
+                    JsWorkerCmd::DispatchClick {
+                        id,
+                        mut dom,
+                        target,
+                        reply,
+                    } => {
+                        let report = if let Some(rt) = pages.get_mut(&id) {
+                            rt.dispatch_click(&mut dom, target)
+                        } else {
+                            JsExecReport::default()
+                        };
+                        let _ = reply.send((dom, report));
+                    }
+                    JsWorkerCmd::Destroy { id, reply } => {
+                        pages.remove(&id);
+                        pages.shrink_to_fit();
+                        boa_engine::gc::force_collect();
+                        let _ = reply.send(());
+                    }
+                    JsWorkerCmd::Shutdown => {
+                        pages.clear();
+                        boa_engine::gc::force_collect();
+                        break;
+                    }
                 }
-            })
-            .expect("failed to spawn kestrel-js-worker thread");
-        tx
-    })
+            }
+            // Release all thread-local Boa GC state before thread termination.
+            pages.clear();
+            boa_engine::gc::force_collect();
+        })
+        .expect("failed to spawn kestrel-js-worker thread");
+    JsWorker {
+        generation,
+        tx,
+        join: Some(join),
+        active_pages: 0,
+    }
 }
 
 /// Thread-safe (`Send + Sync`) handle to a live per-page Boa JS context.
 ///
 /// Pages with no scripts never allocate a `JsPageHandle` (zero JS RAM overhead).
-/// Dropping a `JsPageHandle` deterministically destroys its Boa context.
+/// Dropping or shutting down a `JsPageHandle` synchronously destroys its Boa context,
+/// runs Boa GC collection, and terminates the worker thread when no live JS tabs remain
+/// so thread stacks and thread-local Boa GC heaps return cleanly to the OS.
 #[derive(Debug)]
 pub struct JsPageHandle {
     id: u64,
+    worker_gen: u64,
+    tx: Mutex<Option<mpsc::Sender<JsWorkerCmd>>>,
 }
 
 impl JsPageHandle {
+    /// Conservative estimated RAM footprint of one live Boa JS realm/context (~1 MiB).
+    pub const ESTIMATED_CONTEXT_BYTES: usize = 1024 * 1024;
+
+    /// Returns the number of currently live Boa JS page contexts across the process.
+    pub fn active_context_count() -> usize {
+        let guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map_or(0, |w| w.active_pages)
+    }
+
+    /// Returns `true` if the background `"kestrel-js-worker"` thread is currently running.
+    pub fn is_worker_running() -> bool {
+        let guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_some()
+    }
+
     pub fn create(url: &str, viewport: Viewport, config: JsConfig) -> Self {
         let id = NEXT_JS_PAGE_ID.fetch_add(1, Ordering::Relaxed);
+        let (worker_gen, tx) = {
+            let mut guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            let worker = guard.get_or_insert_with(spawn_js_worker);
+            worker.active_pages += 1;
+            (worker.generation, worker.tx.clone())
+        };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let _ = js_worker_sender().send(JsWorkerCmd::Create {
+        let _ = tx.send(JsWorkerCmd::Create {
             id,
             url: url.to_owned(),
             viewport,
@@ -1807,20 +1857,34 @@ impl JsPageHandle {
             reply: reply_tx,
         });
         let _ = reply_rx.recv();
-        Self { id }
+        Self {
+            id,
+            worker_gen,
+            tx: Mutex::new(Some(tx)),
+        }
+    }
+
+    fn sender(&self) -> Option<mpsc::Sender<JsWorkerCmd>> {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_viewport(&self, viewport: Viewport) {
-        let _ = js_worker_sender().send(JsWorkerCmd::SetViewport {
+        let Some(tx) = self.sender() else {
+            return;
+        };
+        let _ = tx.send(JsWorkerCmd::SetViewport {
             id: self.id,
             viewport,
         });
     }
 
     pub fn eval_scripts(&self, dom: &mut ArenaDom, scripts: Vec<String>) -> JsExecReport {
+        let Some(tx) = self.sender() else {
+            return JsExecReport::default();
+        };
         let moved = std::mem::take(dom);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let _ = js_worker_sender().send(JsWorkerCmd::EvalScripts {
+        let _ = tx.send(JsWorkerCmd::EvalScripts {
             id: self.id,
             dom: moved,
             scripts,
@@ -1835,9 +1899,12 @@ impl JsPageHandle {
     }
 
     pub fn dispatch_click(&self, dom: &mut ArenaDom, target: NodeId) -> JsExecReport {
+        let Some(tx) = self.sender() else {
+            return JsExecReport::default();
+        };
         let moved = std::mem::take(dom);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let _ = js_worker_sender().send(JsWorkerCmd::DispatchClick {
+        let _ = tx.send(JsWorkerCmd::DispatchClick {
             id: self.id,
             dom: moved,
             target,
@@ -1850,12 +1917,61 @@ impl JsPageHandle {
             JsExecReport::default()
         }
     }
+
+    /// Synchronously destroys this page's Boa JS context, forces GC collection, and
+    /// shuts down the worker thread if no other live JS pages remain.
+    pub fn shutdown(&mut self) {
+        let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+
+        // 1. Synchronously drop this page's Boa `Context` while `active_pages >= 1`
+        // guarantees the worker thread is still alive to process our `Destroy`.
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(JsWorkerCmd::Destroy {
+                id: self.id,
+                reply: ack_tx,
+            })
+            .is_ok()
+        {
+            let _ = ack_rx.recv();
+        }
+        drop(tx);
+
+        // 2. Decrement active page count and reap the worker thread if it was the last page.
+        let worker_to_stop = {
+            let mut guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(worker) = guard.as_mut() {
+                if worker.generation == self.worker_gen {
+                    worker.active_pages = worker.active_pages.saturating_sub(1);
+                    if worker.active_pages == 0 {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(mut worker) = worker_to_stop {
+            let _ = worker.tx.send(JsWorkerCmd::Shutdown);
+            drop(worker.tx);
+            if let Some(join) = worker.join.take() {
+                if join.thread().id() != std::thread::current().id() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
 }
 
 impl Drop for JsPageHandle {
     fn drop(&mut self) {
-        if let Some(tx) = JS_WORKER_TX.get() {
-            let _ = tx.send(JsWorkerCmd::Destroy { id: self.id });
-        }
+        self.shutdown();
     }
 }

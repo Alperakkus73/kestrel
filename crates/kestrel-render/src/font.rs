@@ -31,6 +31,19 @@ use crate::fallback_font::{
 /// 4096 glyphs at ~300 bytes average consumes ~1.2 MiB of RAM on mobile.
 pub const DEFAULT_GLYPH_CACHE_CAPACITY: usize = 4096;
 
+/// Reduced mobile low-RAM glyph cache capacity (1024 glyphs ≈ ~250–350 KiB).
+pub const MOBILE_GLYPH_CACHE_CAPACITY: usize = 1024;
+
+/// Maximum on-disk byte size permitted for primary system font faces (2 MiB).
+/// Checked via file metadata BEFORE `std::fs::read` so massive CJK/fallback packs
+/// are never loaded into mobile RAM.
+pub const MAX_PRIMARY_FONT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum on-disk byte size permitted for secondary script fallback fonts (4 MiB).
+/// Checked via file metadata BEFORE `std::fs::read` to reject 15–40 MiB CJK bundles
+/// such as `NotoSansCJK-Regular.ttc` or oversized `DroidSansFallback.ttf`.
+pub const MAX_FALLBACK_FONT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Font style descriptor for text shaping, measurement, and glyph rasterization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FontStyle {
@@ -161,6 +174,8 @@ struct LoadedFont {
     font: Font,
     is_bold: bool,
     approx_bytes: usize,
+    /// Original disk path if loaded from the filesystem (enables drop-and-reload on memory trim).
+    disk_path: Option<PathBuf>,
 }
 
 struct LazySlot {
@@ -177,14 +192,6 @@ impl LazySlot {
             attempted: false,
         }
     }
-
-    fn with_candidate(path: Option<PathBuf>) -> Self {
-        Self {
-            candidate_path: path,
-            loaded: None,
-            attempted: false,
-        }
-    }
 }
 
 /// Pure-Rust multilingual font engine with lazy system font discovery,
@@ -193,7 +200,10 @@ pub struct FontEngine {
     slots: [LazySlot; 6],
     fallback_fonts: Vec<LoadedFont>,
     pending_fallback_paths: Vec<PathBuf>,
-    glyph_cache: LruCache<GlyphCacheKey, CachedGlyph, RandomState>,
+    glyph_cache: Option<LruCache<GlyphCacheKey, CachedGlyph, RandomState>>,
+    glyph_cache_capacity: NonZeroUsize,
+    discover_system_fonts: bool,
+    system_fonts_discovered: bool,
     cache_hits: u64,
     cache_misses: u64,
     cached_glyph_bytes: usize,
@@ -207,59 +217,47 @@ impl FontEngine {
         Self::with_cache_capacity(DEFAULT_GLYPH_CACHE_CAPACITY)
     }
 
-    /// Creates a `FontEngine` with automatic system font discovery and custom glyph cache capacity.
+    /// Creates a `FontEngine` with automatic size-capped system font discovery and custom
+    /// glyph cache capacity. Eagerly loads only the lightweight primary regular font
+    /// (`<= 2 MiB`) and defers all bold/italic/mono/script fallback faces until needed.
     pub fn with_cache_capacity(capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity.max(1)).expect("capacity >= 1");
+        let mut engine = Self::new_lazy(capacity);
+        engine.ensure_system_fonts_discovered();
+        // Eagerly load only the primary regular font (~300-750 KB, <= 2 MiB cap) for callers
+        // using the standard constructor.
+        engine.ensure_slot_loaded(FontSlot::Regular);
+        engine
+    }
 
-        let regular_path = first_existing_path(REGULAR_CANDIDATES);
-        let bold_path = first_existing_path(BOLD_CANDIDATES);
-        let italic_path = first_existing_path(ITALIC_CANDIDATES);
-        let bold_italic_path = first_existing_path(BOLD_ITALIC_CANDIDATES);
-        let mono_path = first_existing_path(MONO_CANDIDATES);
-        let mono_bold_path = first_existing_path(MONO_BOLD_CANDIDATES);
-
-        let mut seen = HashSet::new();
-        for p in [
-            &regular_path,
-            &bold_path,
-            &italic_path,
-            &bold_italic_path,
-            &mono_path,
-            &mono_bold_path,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            seen.insert(p.clone());
-        }
-
-        let pending_fallback_paths: Vec<PathBuf> = FALLBACK_CANDIDATES
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file() && seen.insert(p.clone()))
-            .collect();
-
-        let mut engine = Self {
+    /// Creates a strictly lazy `FontEngine` that allocates **0 bytes** of font files and
+    /// **0 bytes** of glyph cache at startup.
+    ///
+    /// System font discovery and loading happen strictly on demand on the first
+    /// `measure_text`, `line_metrics`, `char_advance`, or `rasterize_glyph` call, enforcing
+    /// strict metadata size caps (`<= 2 MiB` primary, `<= 4 MiB` fallback) BEFORE reading
+    /// any file from disk.
+    pub fn new_lazy(glyph_cache_capacity: usize) -> Self {
+        let cap = NonZeroUsize::new(glyph_cache_capacity.max(1)).expect("capacity >= 1");
+        Self {
             slots: [
-                LazySlot::with_candidate(regular_path),
-                LazySlot::with_candidate(bold_path),
-                LazySlot::with_candidate(italic_path),
-                LazySlot::with_candidate(bold_italic_path),
-                LazySlot::with_candidate(mono_path),
-                LazySlot::with_candidate(mono_bold_path),
+                LazySlot::empty(),
+                LazySlot::empty(),
+                LazySlot::empty(),
+                LazySlot::empty(),
+                LazySlot::empty(),
+                LazySlot::empty(),
             ],
             fallback_fonts: Vec::new(),
-            pending_fallback_paths,
-            glyph_cache: LruCache::with_hasher(cap, RandomState::default()),
+            pending_fallback_paths: Vec::new(),
+            glyph_cache: None,
+            glyph_cache_capacity: cap,
+            discover_system_fonts: true,
+            system_fonts_discovered: false,
             cache_hits: 0,
             cache_misses: 0,
             cached_glyph_bytes: 0,
             loaded_font_bytes: 0,
-        };
-
-        // Eagerly load only the primary regular font (~400-750 KB, <3 ms) so startup is instant.
-        engine.ensure_slot_loaded(FontSlot::Regular);
-        engine
+        }
     }
 
     /// Creates a `FontEngine` using ONLY the embedded pure-Rust fallback bitmap font
@@ -277,7 +275,10 @@ impl FontEngine {
             ],
             fallback_fonts: Vec::new(),
             pending_fallback_paths: Vec::new(),
-            glyph_cache: LruCache::with_hasher(cap, RandomState::default()),
+            glyph_cache: None,
+            glyph_cache_capacity: cap,
+            discover_system_fonts: false,
+            system_fonts_discovered: true,
             cache_hits: 0,
             cache_misses: 0,
             cached_glyph_bytes: 0,
@@ -305,10 +306,42 @@ impl FontEngine {
             font,
             is_bold: slot.is_bold(),
             approx_bytes,
+            disk_path: None,
         });
         self.slots[idx].attempted = true;
         self.clear_cache();
         Ok(())
+    }
+
+    /// Loads a primary font file into `slot` only if its on-disk metadata size is `<= max_bytes`.
+    ///
+    /// Returns `Ok(false)` cleanly WITHOUT reading the file if the file is missing, empty,
+    /// or exceeds `max_bytes`.
+    pub fn load_font_path_capped(
+        &mut self,
+        slot: FontSlot,
+        path: &Path,
+        max_bytes: usize,
+    ) -> KestrelResult<bool> {
+        if !is_file_within_size_cap(path, max_bytes) {
+            return Ok(false);
+        }
+        let Some(loaded) = load_font_file(path, slot.is_bold(), max_bytes) else {
+            return Err(KestrelError::Render(format!(
+                "failed to load capped font file: {}",
+                path.display()
+            )));
+        };
+        let idx = slot.index();
+        if let Some(prev) = self.slots[idx].loaded.take() {
+            self.loaded_font_bytes = self.loaded_font_bytes.saturating_sub(prev.approx_bytes);
+        }
+        self.loaded_font_bytes += loaded.approx_bytes;
+        self.slots[idx].candidate_path = Some(path.to_path_buf());
+        self.slots[idx].loaded = Some(loaded);
+        self.slots[idx].attempted = true;
+        self.clear_cache();
+        Ok(true)
     }
 
     /// Appends a fallback TrueType/OpenType font from raw bytes.
@@ -326,18 +359,53 @@ impl FontEngine {
             font,
             is_bold: false,
             approx_bytes,
+            disk_path: None,
         });
         self.clear_cache();
         Ok(())
     }
 
+    /// Appends a fallback font file only if its on-disk metadata size is `<= max_bytes`.
+    ///
+    /// Returns `Ok(false)` cleanly WITHOUT reading the file if it exceeds `max_bytes`.
+    pub fn add_fallback_font_path_capped(
+        &mut self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> KestrelResult<bool> {
+        if !is_file_within_size_cap(path, max_bytes) {
+            return Ok(false);
+        }
+        let Some(loaded) = load_font_file(path, false, max_bytes) else {
+            return Err(KestrelError::Render(format!(
+                "failed to load capped fallback font file: {}",
+                path.display()
+            )));
+        };
+        self.loaded_font_bytes += loaded.approx_bytes;
+        self.fallback_fonts.push(loaded);
+        self.clear_cache();
+        Ok(true)
+    }
+
     /// Returns `true` if at least one TrueType/OpenType system or registered font is available.
     pub fn has_system_fonts(&self) -> bool {
-        self.slots
+        if self
+            .slots
             .iter()
             .any(|s| s.loaded.is_some() || s.candidate_path.is_some())
             || !self.fallback_fonts.is_empty()
             || !self.pending_fallback_paths.is_empty()
+        {
+            return true;
+        }
+        if self.discover_system_fonts && !self.system_fonts_discovered {
+            return first_existing_path_capped(REGULAR_CANDIDATES, MAX_PRIMARY_FONT_BYTES).is_some()
+                || FALLBACK_CANDIDATES
+                    .iter()
+                    .any(|p| is_file_within_size_cap(Path::new(p), MAX_FALLBACK_FONT_BYTES));
+        }
+        false
     }
 
     /// Returns names of currently loaded TrueType/OpenType fonts.
@@ -354,10 +422,79 @@ impl FontEngine {
         names
     }
 
-    /// Clears the glyph bitmap LRU cache (useful under extreme mobile memory pressure).
+    /// Clears and releases the glyph bitmap LRU cache (useful under mobile memory pressure).
     pub fn clear_cache(&mut self) {
-        self.glyph_cache.clear();
+        self.glyph_cache = None;
         self.cached_glyph_bytes = 0;
+    }
+
+    /// Releases cached glyph bitmaps and, when `drop_loaded_fonts` is `true`, drops
+    /// secondary/non-primary disk-backed `fontdue::Font` allocations (bold, italic,
+    /// bold-italic, monospace, and script fallbacks) while preserving reloadability on demand.
+    pub fn trim_memory(&mut self, drop_loaded_fonts: bool) {
+        self.clear_cache();
+        if !drop_loaded_fonts {
+            return;
+        }
+
+        // Drop secondary/non-primary style slots (`slots[1..]`) loaded from disk so they can
+        // reload lazily if needed again later.
+        for slot in &mut self.slots[1..] {
+            let can_reload = slot
+                .loaded
+                .as_ref()
+                .is_some_and(|f| f.disk_path.is_some());
+            if can_reload {
+                if let Some(dropped) = slot.loaded.take() {
+                    self.loaded_font_bytes =
+                        self.loaded_font_bytes.saturating_sub(dropped.approx_bytes);
+                }
+                slot.attempted = false;
+            }
+        }
+
+        // Drop disk-backed fallback fonts and restore their paths to the front of
+        // `pending_fallback_paths` in original priority order.
+        let mut restored_paths: Vec<PathBuf> = Vec::new();
+        let mut retained_fallbacks: Vec<LoadedFont> = Vec::new();
+        for loaded in self.fallback_fonts.drain(..) {
+            if let Some(path) = loaded.disk_path {
+                self.loaded_font_bytes =
+                    self.loaded_font_bytes.saturating_sub(loaded.approx_bytes);
+                restored_paths.push(path);
+            } else {
+                retained_fallbacks.push(loaded);
+            }
+        }
+        self.fallback_fonts = retained_fallbacks;
+        self.fallback_fonts.shrink_to_fit();
+
+        if !restored_paths.is_empty() {
+            restored_paths.append(&mut self.pending_fallback_paths);
+            self.pending_fallback_paths = restored_paths;
+            self.pending_fallback_paths.shrink_to_fit();
+        }
+    }
+
+    /// Aggressively releases the glyph cache AND all disk-backed fonts (including the primary
+    /// regular face), bringing resident font RAM back to 0 bytes while preserving transparent
+    /// lazy reload on the next render or measurement.
+    pub fn release_all_disk_fonts(&mut self) {
+        self.trim_memory(true);
+        let primary = &mut self.slots[FontSlot::Regular.index()];
+        let can_reload = primary
+            .loaded
+            .as_ref()
+            .is_some_and(|f| f.disk_path.is_some());
+        if can_reload {
+            if let Some(dropped) = primary.loaded.take() {
+                self.loaded_font_bytes =
+                    self.loaded_font_bytes.saturating_sub(dropped.approx_bytes);
+            }
+            primary.attempted = false;
+        }
+        self.fallback_fonts.shrink_to_fit();
+        self.pending_fallback_paths.shrink_to_fit();
     }
 
     /// Returns telemetry counters for the LRU glyph bitmap cache.
@@ -365,8 +502,8 @@ impl FontEngine {
         GlyphCacheStats {
             hits: self.cache_hits,
             misses: self.cache_misses,
-            entries: self.glyph_cache.len(),
-            capacity: self.glyph_cache.cap().get(),
+            entries: self.glyph_cache.as_ref().map_or(0, LruCache::len),
+            capacity: self.glyph_cache_capacity.get(),
             cached_bytes: self.cached_glyph_bytes,
         }
     }
@@ -378,6 +515,7 @@ impl FontEngine {
 
     /// Returns vertical line metrics (ascent, descent, line gap) for `font_size` and `style`.
     pub fn line_metrics(&mut self, font_size: f32, style: FontStyle) -> LineMetrics {
+        self.ensure_system_fonts_discovered();
         let px = font_size.clamp(1.0, 512.0);
         let preferred = self.preferred_slots(style);
         for slot in preferred {
@@ -569,7 +707,7 @@ impl FontEngine {
     pub fn char_advance(&mut self, ch: char, font_size: f32, style: FontStyle) -> f32 {
         let px = font_size.clamp(1.0, 512.0);
         let key = GlyphCacheKey::new(ch, px, style);
-        if let Some(cached) = self.glyph_cache.peek(&key) {
+        if let Some(cached) = self.glyph_cache.as_ref().and_then(|c| c.peek(&key)) {
             return cached.advance_width;
         }
         if let Some((font_ref, font_is_bold)) = self.resolve_ttf_font_for_char(ch, style) {
@@ -600,10 +738,12 @@ impl FontEngine {
         let px = font_size.clamp(1.0, 512.0);
         let key = GlyphCacheKey::new(ch, px, style);
 
-        if self.glyph_cache.contains(&key) {
+        if self.glyph_cache.as_ref().is_some_and(|c| c.contains(&key)) {
             self.cache_hits += 1;
             return self
                 .glyph_cache
+                .as_mut()
+                .expect("checked is_some above")
                 .get(&key)
                 .expect("checked contains immediately above");
         }
@@ -612,14 +752,19 @@ impl FontEngine {
         let glyph = self.rasterize_glyph_uncached(ch, px, style);
         let new_bytes = glyph.coverage.len();
 
-        if let Some((_evicted_k, evicted_v)) = self.glyph_cache.push(key, glyph) {
+        let cap = self.glyph_cache_capacity;
+        let cache = self
+            .glyph_cache
+            .get_or_insert_with(|| LruCache::with_hasher(cap, RandomState::default()));
+
+        if let Some((_evicted_k, evicted_v)) = cache.push(key, glyph) {
             self.cached_glyph_bytes = self
                 .cached_glyph_bytes
                 .saturating_sub(evicted_v.coverage.len());
         }
         self.cached_glyph_bytes += new_bytes;
 
-        self.glyph_cache
+        cache
             .get(&key)
             .expect("just inserted glyph into LRU cache")
     }
@@ -728,9 +873,54 @@ impl FontEngine {
         }
     }
 
+    fn ensure_system_fonts_discovered(&mut self) {
+        if self.system_fonts_discovered || !self.discover_system_fonts {
+            return;
+        }
+        self.system_fonts_discovered = true;
+
+        let regular_path = first_existing_path_capped(REGULAR_CANDIDATES, MAX_PRIMARY_FONT_BYTES);
+        let bold_path = first_existing_path_capped(BOLD_CANDIDATES, MAX_PRIMARY_FONT_BYTES);
+        let italic_path = first_existing_path_capped(ITALIC_CANDIDATES, MAX_PRIMARY_FONT_BYTES);
+        let bold_italic_path =
+            first_existing_path_capped(BOLD_ITALIC_CANDIDATES, MAX_PRIMARY_FONT_BYTES);
+        let mono_path = first_existing_path_capped(MONO_CANDIDATES, MAX_PRIMARY_FONT_BYTES);
+        let mono_bold_path =
+            first_existing_path_capped(MONO_BOLD_CANDIDATES, MAX_PRIMARY_FONT_BYTES);
+
+        let discovered = [
+            regular_path,
+            bold_path,
+            italic_path,
+            bold_italic_path,
+            mono_path,
+            mono_bold_path,
+        ];
+
+        let mut seen = HashSet::new();
+        for (slot, cand) in self.slots.iter_mut().zip(discovered) {
+            if let Some(ref existing) = slot.candidate_path {
+                seen.insert(existing.clone());
+            } else if slot.loaded.is_none() && !slot.attempted {
+                if let Some(ref p) = cand {
+                    seen.insert(p.clone());
+                }
+                slot.candidate_path = cand;
+            }
+        }
+
+        for p in FALLBACK_CANDIDATES.iter().map(PathBuf::from) {
+            if is_file_within_size_cap(&p, MAX_FALLBACK_FONT_BYTES) && seen.insert(p.clone()) {
+                self.pending_fallback_paths.push(p);
+            }
+        }
+        self.pending_fallback_paths.shrink_to_fit();
+    }
+
     /// Finds the best loaded TrueType/OpenType font covering `ch`, lazily loading
     /// style slots or script fallback fonts only when needed.
     fn resolve_ttf_font_for_char(&mut self, ch: char, style: FontStyle) -> Option<(&Font, bool)> {
+        self.ensure_system_fonts_discovered();
         let preferred = self.preferred_slots(style);
 
         // 1. Check preferred style slots (loading lazily on first use).
@@ -763,10 +953,11 @@ impl FontEngine {
             return Some((&loaded.font, loaded.is_bold));
         }
 
-        // 3. Lazily load pending script fallback fonts one at a time until one covers `ch`.
+        // 3. Lazily load pending script fallback fonts one at a time until one covers `ch`,
+        // strictly enforcing `MAX_FALLBACK_FONT_BYTES` (4 MiB) before reading from disk.
         while !self.pending_fallback_paths.is_empty() {
             let path = self.pending_fallback_paths.remove(0);
-            if let Some(loaded) = load_font_file(&path, false) {
+            if let Some(loaded) = load_font_file(&path, false, MAX_FALLBACK_FONT_BYTES) {
                 let covers = loaded.font.lookup_glyph_index(ch) != 0;
                 self.loaded_font_bytes += loaded.approx_bytes;
                 self.fallback_fonts.push(loaded);
@@ -789,7 +980,7 @@ impl FontEngine {
         let Some(ref path) = self.slots[idx].candidate_path else {
             return;
         };
-        if let Some(loaded) = load_font_file(path, slot.is_bold()) {
+        if let Some(loaded) = load_font_file(path, slot.is_bold(), MAX_PRIMARY_FONT_BYTES) {
             self.loaded_font_bytes += loaded.approx_bytes;
             self.slots[idx].loaded = Some(loaded);
         }
@@ -820,7 +1011,35 @@ fn dilate_bold_horizontal(coverage: &[u8], width: usize, height: usize) -> Vec<u
     out
 }
 
-fn load_font_file(path: &Path, is_bold: bool) -> Option<LoadedFont> {
+/// Returns `true` iff `path` is a non-empty regular file whose on-disk size is `<= max_bytes`.
+/// Checks filesystem metadata WITHOUT reading any file contents.
+fn is_file_within_size_cap(path: &Path, max_bytes: usize) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.len() > 0 && meta.len() <= max_bytes as u64,
+        Err(_) => false,
+    }
+}
+
+fn load_font_file(path: &Path, is_bold: bool, max_bytes: usize) -> Option<LoadedFont> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            trace!(path = %path.display(), error = %err, "skipping unreadable font path");
+            return None;
+        }
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    if meta.len() > max_bytes as u64 {
+        debug!(
+            path = %path.display(),
+            file_bytes = meta.len(),
+            max_bytes,
+            "skipping oversized system font before read to protect mobile RAM"
+        );
+        return None;
+    }
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(err) => {
@@ -829,6 +1048,15 @@ fn load_font_file(path: &Path, is_bold: bool) -> Option<LoadedFont> {
         }
     };
     let approx_bytes = bytes.len();
+    if approx_bytes == 0 || approx_bytes > max_bytes {
+        debug!(
+            path = %path.display(),
+            file_bytes = approx_bytes,
+            max_bytes,
+            "skipping oversized system font after read"
+        );
+        return None;
+    }
     match Font::from_bytes(bytes, FontSettings::default()) {
         Ok(font) => {
             let name = path
@@ -842,6 +1070,7 @@ fn load_font_file(path: &Path, is_bold: bool) -> Option<LoadedFont> {
                 font,
                 is_bold,
                 approx_bytes,
+                disk_path: Some(path.to_path_buf()),
             })
         }
         Err(err) => {
@@ -851,16 +1080,16 @@ fn load_font_file(path: &Path, is_bold: bool) -> Option<LoadedFont> {
     }
 }
 
-fn first_existing_path(candidates: &[&str]) -> Option<PathBuf> {
+fn first_existing_path_capped(candidates: &[&str], max_bytes: usize) -> Option<PathBuf> {
     candidates
         .iter()
         .map(PathBuf::from)
-        .find(|p| p.is_file())
+        .find(|p| is_file_within_size_cap(p, max_bytes))
 }
 
 // Ordered system font discovery tables: Android first, then Linux, then macOS.
 const REGULAR_CANDIDATES: &[&str] = &[
-    // Android
+    // Android (Roboto-Regular ~300 KB, NotoSans-Regular ~500 KB)
     "/system/fonts/Roboto-Regular.ttf",
     "/system/fonts/NotoSans-Regular.ttf",
     "/system/fonts/DroidSans.ttf",
@@ -941,18 +1170,18 @@ const MONO_BOLD_CANDIDATES: &[&str] = &[
 ];
 
 const FALLBACK_CANDIDATES: &[&str] = &[
-    // Android multilingual fallbacks
+    // Android lightweight per-script fallbacks (all <= 500 KB).
+    // Massive 15–40 MiB CJK/universal packs (e.g. NotoSansCJK-Regular.ttc, oversized
+    // DroidSansFallback.ttf) are intentionally omitted/blocked by MAX_FALLBACK_FONT_BYTES.
     "/system/fonts/NotoNaskhArabic-Regular.ttf",
     "/system/fonts/NotoSansArabic-Regular.ttf",
     "/system/fonts/NotoSansHebrew-Regular.ttf",
     "/system/fonts/NotoSansDevanagari-Regular.ttf",
-    "/system/fonts/DroidSansFallback.ttf",
-    "/system/fonts/NotoSansCJK-Regular.ttc",
-    // Linux multilingual fallbacks
+    // Linux lightweight multilingual fallbacks (all checked <= MAX_FALLBACK_FONT_BYTES)
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/usr/share/fonts/opentype/tlwg/Loma.otf",
     "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf",
     "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
-    "/usr/share/fonts/opentype/tlwg/Loma.otf",
     "/usr/share/fonts/opentype/unifont/unifont.otf",
 ];

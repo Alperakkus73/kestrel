@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Android JNI bridge exposing Kestrel browser sessions to Kotlin"
+description = "Hybrid Android JNI bridge exposing Kestrel's ultra-low-RAM shield, omnibox, history, and lazy pure-Rust Lite engine to Kotlin"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -21,7 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

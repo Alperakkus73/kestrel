@@ -15,6 +15,14 @@ pub struct FontTextMeasurer {
 }
 
 impl FontTextMeasurer {
+    /// Creates a strictly lazy measurer backed by [`FontEngine::new_lazy`] (**0 bytes idle RAM**
+    /// until the first text measurement occurs).
+    pub fn new_lazy() -> Self {
+        Self {
+            fonts: Mutex::new(FontEngine::new_lazy(64)),
+        }
+    }
+
     /// Creates a new measurer backed by system/fallback fonts with a tiny glyph cache
     /// (measurement only inspects advance metrics and does not rasterize bitmaps).
     pub fn new() -> Self {
@@ -34,11 +42,23 @@ impl FontTextMeasurer {
     pub fn estimated_memory_bytes(&self) -> usize {
         self.fonts.lock().estimated_memory_bytes()
     }
+
+    /// Trims cached glyph/font tables under memory pressure.
+    ///
+    /// When `drop_all_fonts` is `true`, releases every disk-backed font table back to `0` bytes.
+    pub fn trim_memory(&self, drop_all_fonts: bool) {
+        let mut engine = self.fonts.lock();
+        if drop_all_fonts {
+            engine.release_all_disk_fonts();
+        } else {
+            engine.trim_memory(true);
+        }
+    }
 }
 
 impl Default for FontTextMeasurer {
     fn default() -> Self {
-        Self::new()
+        Self::new_lazy()
     }
 }
 
@@ -51,6 +71,10 @@ impl TextMeasurer for FontTextMeasurer {
         let mut engine = self.fonts.lock();
         engine.measure_single_line_width(text, font_size, style)
     }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        self.fonts.lock().estimated_memory_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -58,8 +82,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn measures_turkish_bold_monospace_and_edge_cases() {
-        let measurer = FontTextMeasurer::new();
+    fn lazy_measurer_starts_at_zero_bytes_and_measures_turkish_and_monospace() {
+        let measurer = FontTextMeasurer::new_lazy();
+        assert_eq!(
+            measurer.estimated_memory_bytes(),
+            0,
+            "lazy text measurer must consume 0 font bytes before first measurement"
+        );
         assert_eq!(measurer.measure_width("", 16.0, 400, false), 0.0);
         assert_eq!(measurer.measure_width("abc", 0.0, 400, false), 0.0);
         assert_eq!(measurer.measure_width("abc", f32::NAN, 400, false), 0.0);
@@ -71,5 +100,8 @@ mod tests {
         assert!(w_tr > 80.0, "expected realistic Turkish advance width, got {w_tr}");
         assert!(w_tr_large > w_tr * 1.5, "32px should be significantly wider than 16px");
         assert!(w_mono > 50.0, "monospace advance width should be positive");
+
+        measurer.trim_memory(true);
+        assert_eq!(measurer.estimated_memory_bytes(), 0);
     }
 }

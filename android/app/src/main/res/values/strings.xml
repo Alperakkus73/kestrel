@@ -1,30 +1,58 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Kestrel</string>
-    <string name="omnibox_hint">Search with Kestrel or enter URL</string>
+    <string name="omnibox_hint">Search or enter URL (YouTube, Reddit…)</string>
+
     <string name="cd_back">Back</string>
     <string name="cd_forward">Forward</string>
     <string name="cd_reload">Reload</string>
     <string name="cd_tabs">Switch tabs</string>
-    <string name="cd_ad_shield">Toggle ad and tracker shield</string>
+    <string name="cd_ad_shield">Toggle Rust ad and tracker shield</string>
     <string name="cd_perf_hud">Toggle performance HUD</string>
-    <string name="cd_settings">Search engine settings</string>
+    <string name="cd_settings">Browser and search settings</string>
     <string name="cd_close_tab">Close tab</string>
     <string name="cd_security">Connection security</string>
+    <string name="cd_mode_toggle">Switch between Web+Shield and Pure-Rust Lite mode</string>
+    <string name="cd_kestrel_logo">Kestrel Browser</string>
 
+    <!-- Start page -->
+    <string name="start_brand">Kestrel</string>
+    <string name="start_tagline">Hybrid Rust Shield · Ultra-Low RAM · Full Global Web</string>
+    <string name="start_quick_launch">Quick Launch</string>
+    <string name="start_mode_hint">Tap Web+Shield for full video/apps or Lite (Saf Rust) for ultra-low RAM reading</string>
+
+    <!-- Engine mode labels -->
+    <string name="mode_web_short">Web+Shield</string>
+    <string name="mode_lite_short">Lite Rust</string>
+    <string name="mode_web_full">Web+Shield (Full Web)</string>
+    <string name="mode_lite_full">Lite (Saf Rust)</string>
+    <string name="desktop_badge">DESK</string>
+
+    <!-- Tabs sheet -->
     <string name="tabs_sheet_title">Open Tabs</string>
     <string name="new_tab">New Tab</string>
     <string name="new_tab_title">Kestrel Start</string>
+    <string name="tab_status_active">Active</string>
+    <string name="tab_status_hibernated">Hibernated · 0 MB</string>
+    <string name="tab_mode_web">Web+Shield</string>
+    <string name="tab_mode_lite">Lite Rust</string>
 
-    <string name="settings_title">Kestrel Search Engine</string>
-    <string name="settings_subtitle">Configure your independent Kestrel Search endpoint. Works offline with the built-in start and SERP renderer if unreachable.</string>
-    <string name="settings_endpoint_hint">Search server URL (e.g. http://10.0.2.2:8080)</string>
-    <string name="settings_preset_emulator">Emulator Host (10.0.2.2:8080)</string>
+    <!-- Settings dialog -->
+    <string name="settings_title">Kestrel Hybrid Settings</string>
+    <string name="settings_search_section">Default Search Engine</string>
+    <string name="settings_subtitle">Works out-of-the-box worldwide. Kestrel Rust Search automatically falls back to DuckDuckGo if your kestrel-searchd host is unreachable.</string>
+    <string name="settings_endpoint_hint">Kestrel searchd URL (e.g. https://search.example.com)</string>
+    <string name="settings_preset_emulator">Emulator (10.0.2.2:8080)</string>
     <string name="settings_preset_localhost">Localhost (127.0.0.1:8080)</string>
-    <string name="settings_preset_offline">Offline Embedded Mode</string>
-    <string name="settings_adblock_label">Zero-alloc Ad &amp; Tracker Shield</string>
+    <string name="settings_preset_offline">Offline / Fallback</string>
+    <string name="settings_adblock_label">Rust &lt;1µs Ad &amp; Tracker Shield + Cosmetic CSS</string>
+    <string name="settings_desktop_label">Desktop Site Mode (Linux Chrome UA)</string>
+    <string name="settings_lite_label">Ultra-Lite Mode (Pure Rust, 0 WebView)</string>
     <string name="settings_hud_label">Show Live Performance HUD</string>
+    <string name="settings_go_home">Start Page</string>
+    <string name="settings_trim_ram">Trim RAM Now</string>
+
     <string name="action_save">Save</string>
     <string name="action_cancel">Cancel</string>
-    <string name="hud_title">KESTREL ENGINE HUD</string>
+    <string name="hud_title">KESTREL HYBRID HUD</string>
 </resources>

@@ -118,6 +118,15 @@ impl BrowserEngine {
         &self.config
     }
 
+    /// Estimates resident RAM owned by this `BrowserEngine` instance (config, text measurer,
+    /// and cached User-Agent stylesheet if initialized).
+    pub fn estimated_memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.config.js.user_agent.capacity()
+            + self.measurer.estimated_memory_bytes()
+            + css::ua_stylesheet_memory_bytes()
+    }
+
     /// Parses HTML, executes inline/external scripts, cascades CSS (UA + external + `<style>` + inline),
     /// runs Taffy Block/Flex/Grid layout, and builds a flat [`DisplayList`] with hitboxes.
     pub fn load_html(
@@ -320,14 +329,103 @@ impl EnginePage {
         self.dom.node_count()
     }
 
-    /// Estimated RAM footprint of the DOM + display list in bytes.
+    /// Returns `true` if this page currently owns an active Boa JS runtime context.
+    #[inline]
+    pub fn has_active_js(&self) -> bool {
+        self.js_handle.is_some()
+    }
+
+    /// Explicitly drops this page's Boa [`JsPageHandle`] (destroying its JS heap and
+    /// terminating the worker thread when no other live JS tabs remain) while preserving
+    /// the laid-out DOM, styles, layout tree, [`DisplayList`], and interactive hitboxes.
+    pub fn hibernate_js(&mut self) {
+        if let Some(mut handle) = self.js_handle.take() {
+            handle.shutdown();
+        }
+        self.metrics.estimated_memory_bytes = self.estimated_memory_bytes() as u64;
+    }
+
+    /// Reclaims mobile RAM by hibernating the Boa JS runtime and shrinking all DOM, style,
+    /// layout, display-list, hitbox, stylesheet, and log buffers to tightly fit their data.
+    pub fn trim_memory(&mut self) {
+        self.hibernate_js();
+        self.dom.shrink_to_fit();
+        self.style_tree.shrink_to_fit();
+        self.layout_result.shrink_to_fit();
+        shrink_display_list(&mut self.display_list);
+
+        self.hitboxes.shrink_to_fit();
+        for hb in &mut self.hitboxes {
+            if let Some(ref mut href) = hb.href {
+                href.shrink_to_fit();
+            }
+        }
+        self.external_sheets.shrink_to_fit();
+        for sheet in &mut self.external_sheets {
+            sheet.shrink_to_fit();
+        }
+        self.console_logs.shrink_to_fit();
+        for msg in &mut self.console_logs {
+            msg.text.shrink_to_fit();
+        }
+        self.js_errors.shrink_to_fit();
+        for err in &mut self.js_errors {
+            err.shrink_to_fit();
+        }
+        self.local_storage.shrink_to_fit();
+        self.url.shrink_to_fit();
+        self.base_url.shrink_to_fit();
+        self.title.shrink_to_fit();
+
+        self.metrics.estimated_memory_bytes = self.estimated_memory_bytes() as u64;
+    }
+
+    /// Estimated RAM footprint of this page in bytes, accurately including DOM, styles,
+    /// layout tree, display list (plus command string payloads), hitboxes, metadata, and
+    /// active Boa JS context (when not hibernated).
     pub fn estimated_memory_bytes(&self) -> usize {
         let dom_bytes = self.dom.estimated_memory_bytes();
-        let style_bytes =
-            self.style_tree.styles.capacity() * std::mem::size_of::<ComputedStyle>();
-        let dl_bytes = self.display_list.commands.capacity()
-            * std::mem::size_of::<DisplayCommand>();
-        dom_bytes + style_bytes + dl_bytes
+        let style_bytes = self.style_tree.estimated_memory_bytes()
+            + self.external_sheets.capacity() * std::mem::size_of::<Stylesheet>()
+            + self
+                .external_sheets
+                .iter()
+                .map(Stylesheet::estimated_memory_bytes)
+                .sum::<usize>();
+        let layout_bytes = self.layout_result.estimated_memory_bytes();
+        let dl_bytes = estimate_display_list_bytes(&self.display_list);
+        let hitbox_bytes = self.hitboxes.capacity() * std::mem::size_of::<InteractiveHitbox>()
+            + self
+                .hitboxes
+                .iter()
+                .map(|hb| hb.href.as_ref().map_or(0, String::capacity))
+                .sum::<usize>();
+        let meta_bytes = std::mem::size_of::<Self>()
+            + self.url.capacity()
+            + self.base_url.capacity()
+            + self.title.capacity()
+            + self.console_logs.capacity() * std::mem::size_of::<ConsoleMessage>()
+            + self
+                .console_logs
+                .iter()
+                .map(|m| m.text.capacity())
+                .sum::<usize>()
+            + self.js_errors.capacity() * std::mem::size_of::<String>()
+            + self.js_errors.iter().map(String::capacity).sum::<usize>()
+            + self.local_storage.capacity()
+                * (std::mem::size_of::<String>() * 2 + 8)
+            + self
+                .local_storage
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>();
+        let js_bytes = if self.js_handle.is_some() {
+            JsPageHandle::ESTIMATED_CONTEXT_BYTES
+        } else {
+            0
+        };
+
+        dom_bytes + style_bytes + layout_bytes + dl_bytes + hitbox_bytes + meta_bytes + js_bytes
     }
 
     /// Returns resolved URLs for all `<link rel="stylesheet">` tags.
@@ -545,5 +643,54 @@ impl EnginePage {
             mem_kb = self.metrics.estimated_memory_bytes / 1024,
             "kestrel-engine pipeline complete"
         );
+    }
+}
+
+fn estimate_display_list_bytes(dl: &DisplayList) -> usize {
+    let mut total = dl.commands.capacity() * std::mem::size_of::<DisplayCommand>();
+    for cmd in &dl.commands {
+        match cmd {
+            DisplayCommand::DrawText { text, .. } => {
+                total += text.capacity();
+            }
+            DisplayCommand::DrawImage { image_key, alt, .. } => {
+                total += image_key.capacity() + alt.capacity();
+            }
+            DisplayCommand::LinkHitbox { href, title, .. } => {
+                total += href.capacity() + title.as_ref().map_or(0, String::capacity);
+            }
+            DisplayCommand::FillRect { .. }
+            | DisplayCommand::StrokeRect { .. }
+            | DisplayCommand::BorderRadius { .. }
+            | DisplayCommand::PushClip { .. }
+            | DisplayCommand::PopClip => {}
+        }
+    }
+    total
+}
+
+fn shrink_display_list(dl: &mut DisplayList) {
+    dl.commands.shrink_to_fit();
+    for cmd in &mut dl.commands {
+        match cmd {
+            DisplayCommand::DrawText { text, .. } => {
+                text.shrink_to_fit();
+            }
+            DisplayCommand::DrawImage { image_key, alt, .. } => {
+                image_key.shrink_to_fit();
+                alt.shrink_to_fit();
+            }
+            DisplayCommand::LinkHitbox { href, title, .. } => {
+                href.shrink_to_fit();
+                if let Some(ref mut t) = title {
+                    t.shrink_to_fit();
+                }
+            }
+            DisplayCommand::FillRect { .. }
+            | DisplayCommand::StrokeRect { .. }
+            | DisplayCommand::BorderRadius { .. }
+            | DisplayCommand::PushClip { .. }
+            | DisplayCommand::PopClip => {}
+        }
     }
 }

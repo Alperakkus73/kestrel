@@ -286,12 +286,15 @@ impl ArenaDom {
         }
     }
 
-    /// Parses an HTML5 document directly into a flat [`ArenaDom`] using `html5ever`.
+    /// Parses an HTML5 document directly into a flat [`ArenaDom`] using `html5ever`,
+    /// automatically shrinking arena and string capacities to eliminate 2x growth slack.
     pub fn parse_html(html: &str) -> Self {
         let sink = Html5TreeSink::new();
-        parse_document(sink, ParseOpts::default())
+        let mut dom = parse_document(sink, ParseOpts::default())
             .from_utf8()
-            .one(html.as_bytes())
+            .one(html.as_bytes());
+        dom.shrink_to_fit();
+        dom
     }
 
     /// Parses an HTML fragment in the context of `parent` and replaces `parent`'s children.
@@ -369,10 +372,49 @@ impl ArenaDom {
         self.nodes.len()
     }
 
+    /// Allocated slot capacity of the internal `Vec<DomNode>` arena.
+    #[inline]
+    pub fn nodes_capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
+    /// Unused spare node slots retained in the internal `Vec<DomNode>` arena.
+    #[inline]
+    pub fn spare_node_capacity(&self) -> usize {
+        self.nodes.capacity().saturating_sub(self.nodes.len())
+    }
+
     /// Exact byte size of a single [`DomNode`] slot in the flat arena.
     #[inline]
     pub const fn per_node_struct_bytes() -> usize {
         size_of::<DomNode>()
+    }
+
+    /// Shrinks the node arena, per-element attribute vectors, attribute/text/comment strings,
+    /// ID index, template map, and doctype strings to tightly fit their current contents.
+    pub fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+        for node in &mut self.nodes {
+            match &mut node.kind {
+                NodeKind::Element(el) => {
+                    el.attrs.shrink_to_fit();
+                    for attr in &mut el.attrs {
+                        attr.value.shrink_to_fit();
+                    }
+                }
+                NodeKind::Text(s) | NodeKind::Comment(s) => {
+                    s.shrink_to_fit();
+                }
+                NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Doctype => {}
+            }
+        }
+        self.id_index.shrink_to_fit();
+        self.template_contents.shrink_to_fit();
+        if let Some(ref mut dt) = self.doctype {
+            dt.name.shrink_to_fit();
+            dt.public_id.shrink_to_fit();
+            dt.system_id.shrink_to_fit();
+        }
     }
 
     /// Estimates total heap + inline RAM usage of this `ArenaDom` in bytes.

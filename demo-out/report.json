@@ -1,7 +1,7 @@
 {
-  "elapsed_total_ms": 900.251053,
-  "mock_web_origin": "http://127.0.0.1:38103",
-  "searchd_origin": "http://127.0.0.1:39277",
+  "elapsed_total_ms": 727.394959,
+  "mock_web_origin": "http://127.0.0.1:34237",
+  "searchd_origin": "http://127.0.0.1:41539",
   "crawl_stats": {
     "pages_crawled": 8,
     "pages_failed": 0,
@@ -10,86 +10,86 @@
     "bytes_downloaded": 9206,
     "queue_depth": 0,
     "domains_visited": 1,
-    "elapsed_secs": 0.162986656,
-    "pages_per_sec": 49.08377284579665
+    "elapsed_secs": 0.18083749,
+    "pages_per_sec": 44.2386144598667
   },
   "index_stats": {
     "total_docs": 18,
     "shard_count": 4,
-    "index_size_bytes": 1642451,
+    "index_size_bytes": 1642363,
     "unique_domains": 11,
     "pagerank_iterations": 50,
-    "last_commit_unix": 1798211309
+    "last_commit_unix": 1798229079
   },
   "pagerank_iterations": 25,
   "primary_query": "istanbul",
-  "primary_search_elapsed_ms": 1.391653,
+  "primary_search_elapsed_ms": 1.190658,
   "primary_hits": [
     {
-      "url": "http://127.0.0.1:38103/istanbul",
+      "url": "http://127.0.0.1:34237/istanbul",
       "title": "İstanbul Teknoloji ve Rust Tarayıcı Rehberi",
       "snippet": "KESTREL • <b>İSTANBUL</b> Saf Rust • 0 WebView <b>İstanbul</b> Teknoloji ve Rust Tarayıcı Rehberi Boğaziçi, Şanlıurfa ve tüm dünya için 4 kat daha düşük bellekli mobil web motoru.",
-      "score": 21.109829,
-      "bm25_score": 7.707856,
+      "score": 11.381996,
+      "bm25_score": 4.155922,
       "pagerank": 0.1924755,
       "domain": "127.0.0.1",
       "lang": "tr",
-      "fetched_at_unix": 1798211309
+      "fetched_at_unix": 1798229078
     },
     {
-      "url": "http://127.0.0.1:38103/muenchen",
+      "url": "http://127.0.0.1:34237/spam-seo-istanbul",
+      "title": "istanbul istanbul istanbul best cheap buy istanbul click free",
+      "snippet": "<b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> is",
+      "score": 4.2656035,
+      "bm25_score": 19.147617,
+      "pagerank": 0.041465133,
+      "domain": "127.0.0.1",
+      "lang": "tr",
+      "fetched_at_unix": 1798229079
+    },
+    {
+      "url": "http://127.0.0.1:34237/muenchen",
       "title": "München Open-Source Suchmaschine in Rust",
       "snippet": "Empfohlen: <b>İstanbul</b> Leitfaden und Rust Browser .",
-      "score": 2.8163104,
-      "bm25_score": 1.198879,
+      "score": 2.5460746,
+      "bm25_score": 1.083842,
       "pagerank": 0.09679045,
       "domain": "127.0.0.1",
       "lang": "de",
-      "fetched_at_unix": 1798211309
+      "fetched_at_unix": 1798229078
     },
     {
-      "url": "http://127.0.0.1:38103/bogazici",
-      "title": "Boğaziçi Bilim ve Denizcilik Tarihi",
-      "snippet": "Detaylar için <b>İstanbul</b> Teknoloji Rehberi ve Rust Mobil Tarayıcı sayfalarına göz atın.",
-      "score": 2.7908437,
-      "bm25_score": 1.2453765,
-      "pagerank": 0.06486884,
-      "domain": "127.0.0.1",
-      "lang": "tr",
-      "fetched_at_unix": 1798211309
-    },
-    {
-      "url": "http://127.0.0.1:38103/sitemap-guide",
+      "url": "http://127.0.0.1:34237/sitemap-guide",
       "title": "Kestrel Sitemap Discovery Verification Page",
       "snippet": "Reference: <b>İstanbul</b> Portal .",
-      "score": 2.5676954,
-      "bm25_score": 1.2107118,
+      "score": 2.3150342,
+      "bm25_score": 1.0915778,
       "pagerank": 0.041465133,
       "domain": "127.0.0.1",
       "lang": "en",
-      "fetched_at_unix": 1798211309
+      "fetched_at_unix": 1798229078
     },
     {
-      "url": "http://127.0.0.1:38103/rust-mobile",
+      "url": "http://127.0.0.1:34237/rust-mobile",
       "title": "Kestrel Arena DOM Mobile Browser Architecture",
       "snippet": "Read the <b>İstanbul</b> Turkish engineering guide , München search research , and Tokyo browser notes .",
-      "score": 1.8022878,
-      "bm25_score": 0.73588187,
+      "score": 2.2149868,
+      "bm25_score": 0.9043886,
       "pagerank": 0.13993733,
       "domain": "127.0.0.1",
       "lang": "en",
-      "fetched_at_unix": 1798211309
+      "fetched_at_unix": 1798229078
     },
     {
-      "url": "http://127.0.0.1:38103/spam-seo-istanbul",
-      "title": "istanbul istanbul istanbul best cheap buy istanbul click free",
-      "snippet": "<b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> <b>istanbul</b> is",
-      "score": 1.4878346,
-      "bm25_score": 6.6786532,
-      "pagerank": 0.041465133,
+      "url": "http://127.0.0.1:34237/bogazici",
+      "title": "Boğaziçi Bilim ve Denizcilik Tarihi",
+      "snippet": "Detaylar için <b>İstanbul</b> Teknoloji Rehberi ve Rust Mobil Tarayıcı sayfalarına göz atın.",
+      "score": 2.0131242,
+      "bm25_score": 0.8983295,
+      "pagerank": 0.06486884,
       "domain": "127.0.0.1",
       "lang": "tr",
-      "fetched_at_unix": 1798211309
+      "fetched_at_unix": 1798229078
     }
   ],
   "multilingual_probes": [
@@ -97,35 +97,35 @@
       "language": "de",
       "query": "munchen suchmaschine",
       "total_hits": 2,
-      "top_url": "http://127.0.0.1:38103/muenchen",
+      "top_url": "http://127.0.0.1:34237/muenchen",
       "top_title": "München Open-Source Suchmaschine in Rust"
     },
     {
       "language": "ar",
       "query": "كيستريل",
       "total_hits": 2,
-      "top_url": "http://127.0.0.1:38103/arabic-rtl",
+      "top_url": "http://127.0.0.1:34237/arabic-rtl",
       "top_title": "كيستريل — متصفح ومحرك بحث مستقل"
     },
     {
       "language": "ja",
       "query": "東京",
       "total_hits": 2,
-      "top_url": "http://127.0.0.1:38103/tokyo-ja",
+      "top_url": "http://127.0.0.1:34237/tokyo-ja",
       "top_title": "東京の高速Rustモバイルブラウザと独立検索エンジン"
     },
     {
       "language": "en",
       "query": "arena dom mobile browser",
       "total_hits": 1,
-      "top_url": "http://127.0.0.1:38103/rust-mobile",
+      "top_url": "http://127.0.0.1:34237/rust-mobile",
       "top_title": "Kestrel Arena DOM Mobile Browser Architecture"
     }
   ],
   "tap_x": 195.0,
   "tap_y": 176.5,
   "tap_scroll_y": 0.0,
-  "tapped_url": "http://127.0.0.1:38103/istanbul",
+  "tapped_url": "http://127.0.0.1:34237/istanbul",
   "destination_title": "İstanbul Teknoloji ve Rust Tarayıcı Rehberi",
   "destination_js_status_text": "Boa JS Aktif • Kestrel Engine Doğrulandı",
   "destination_blocked_urls": [
@@ -145,48 +145,48 @@
   "destination_stylesheets_loaded": 1,
   "destination_images_loaded": 1,
   "serp_metrics": {
-    "fetch_ms": 3.407214,
-    "parse_ms": 0.389423,
-    "style_ms": 0.8848159999999999,
-    "layout_ms": 58.70895,
-    "paint_ms": 17.416193999999997,
+    "fetch_ms": 3.623521,
+    "parse_ms": 0.380438,
+    "style_ms": 0.802091,
+    "layout_ms": 54.200049,
+    "paint_ms": 10.562767000000001,
     "js_ms": 0.0,
     "blocked_requests": 0,
     "dom_nodes": 178,
-    "estimated_memory_bytes": 8191714
+    "estimated_memory_bytes": 8199328
   },
   "page_metrics": {
-    "fetch_ms": 1.514092,
-    "parse_ms": 0.20111099999999998,
-    "style_ms": 0.26311,
-    "layout_ms": 324.162146,
-    "paint_ms": 20.088868999999995,
-    "js_ms": 0.13075399999999998,
+    "fetch_ms": 1.44785,
+    "parse_ms": 0.27600800000000003,
+    "style_ms": 0.267963,
+    "layout_ms": 131.93643899999998,
+    "paint_ms": 13.945517,
+    "js_ms": 0.156338,
     "blocked_requests": 3,
     "dom_nodes": 92,
-    "estimated_memory_bytes": 17028908
+    "estimated_memory_bytes": 11917110
   },
   "serp_visual": {
     "width": 780,
     "height": 1688,
     "total_pixels": 1316640,
-    "non_background_pixels": 317900,
-    "non_background_ratio": 0.24144792805930246,
+    "non_background_pixels": 310849,
+    "non_background_ratio": 0.23609262972414632,
     "distinct_color_buckets": 94
   },
   "page_visual": {
     "width": 780,
     "height": 1688,
     "total_pixels": 1316640,
-    "non_background_pixels": 1074227,
-    "non_background_ratio": 0.8158851318507717,
+    "non_background_pixels": 1035131,
+    "non_background_ratio": 0.7861913659010815,
     "distinct_color_buckets": 278
   },
   "serp_png_path": "/home/antigravity/kestrel/demo-out/serp.png",
   "page_png_path": "/home/antigravity/kestrel/demo-out/page.png",
   "process_memory": {
-    "vm_rss_kb": 223892,
-    "vm_hwm_kb": 223892
+    "vm_rss_kb": 160492,
+    "vm_hwm_kb": 160492
   },
   "assertions": {
     "robots_blocked_private_page": true,

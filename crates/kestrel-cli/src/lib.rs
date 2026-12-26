@@ -5,7 +5,10 @@ pub mod browse;
 pub mod demo_e2e;
 pub mod telemetry;
 
-pub use bench::{print_benchmark_report, run_benchmarks, BenchmarkSuiteReport};
+pub use bench::{
+    print_benchmark_report, run_benchmarks, BenchmarkSuiteReport, IdleHybridShieldBench,
+    JsHibernationBench, YoutubeRedditShieldBench, ZeroCopyMobileRenderBench,
+};
 pub use browse::{
     load_url_into_engine, print_browse_report, query_kestrel_search_api, render_page_to_png,
     run_browse, BrowseOptions, BrowseReport, LoadedPageContext,

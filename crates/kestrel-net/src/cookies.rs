@@ -535,6 +535,40 @@ impl CookieStore {
         self.cookies.read().is_empty()
     }
 
+    /// Removes expired cookies and shrinks excess backing storage. Returns number removed.
+    pub fn prune_expired(&self) -> usize {
+        let now = now_unix_secs();
+        let mut jar = self.cookies.write();
+        let before = jar.len();
+        jar.retain(|c| !c.is_expired_at(now));
+        let removed = before.saturating_sub(jar.len());
+        if removed > 0 {
+            self.counters
+                .expired_pruned
+                .fetch_add(removed as u64, Ordering::Relaxed);
+        }
+        if jar.capacity() > jar.len().saturating_mul(2).max(16) {
+            jar.shrink_to_fit();
+        }
+        removed
+    }
+
+    /// Returns the estimated heap + struct RAM footprint of this [`CookieStore`] in bytes.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let jar = self.cookies.read();
+        let items: usize = jar
+            .iter()
+            .map(|c| {
+                c.name.capacity()
+                    + c.value.capacity()
+                    + c.domain.capacity()
+                    + c.path.capacity()
+                    + c.partition_key.as_ref().map_or(0, String::capacity)
+            })
+            .sum();
+        std::mem::size_of::<Self>() + jar.capacity() * std::mem::size_of::<Cookie>() + items
+    }
+
     /// Returns a snapshot of cookie jar counts and privacy-blocking telemetry.
     pub fn stats(&self) -> CookieStats {
         CookieStats {

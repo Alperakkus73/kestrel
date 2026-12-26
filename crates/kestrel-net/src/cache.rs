@@ -192,6 +192,7 @@ pub struct CacheStats {
 
 struct MemoryCacheState {
     lru: LruCache<String, CachedResponse>,
+    cap: NonZeroUsize,
     total_bytes: usize,
     next_seq: u64,
 }
@@ -222,6 +223,7 @@ impl HttpCache {
         Self {
             backend: CacheBackend::Memory(Mutex::new(MemoryCacheState {
                 lru: LruCache::new(cap),
+                cap,
                 total_bytes: 0,
                 next_seq: 1,
             })),
@@ -564,6 +566,37 @@ impl HttpCache {
                     .map_err(|e| KestrelError::Storage(e.to_string()))?;
                 Ok(())
             }
+        }
+    }
+
+    /// Immediately evicts all in-memory HTTP cache entries and releases LRU table capacity
+    /// (designed for Android `onTrimMemory`). Leaves persistent `redb` disk caches intact.
+    ///
+    /// Returns the estimated number of heap bytes freed.
+    pub fn trim_memory(&self) -> usize {
+        match &self.backend {
+            CacheBackend::Memory(lock) => {
+                let mut state = lock.lock();
+                let freed = state.total_bytes + state.lru.len() * 64;
+                let cap = state.cap;
+                state.lru = LruCache::new(cap);
+                state.total_bytes = 0;
+                freed
+            }
+            CacheBackend::Disk { .. } => 0,
+        }
+    }
+
+    /// Returns the estimated in-memory RAM footprint of this [`HttpCache`] in bytes.
+    ///
+    /// Persistent `redb` entries stored on disk are not counted as heap RAM.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        match &self.backend {
+            CacheBackend::Memory(lock) => {
+                let state = lock.lock();
+                std::mem::size_of::<Self>() + state.total_bytes + state.lru.len() * 64
+            }
+            CacheBackend::Disk { .. } => std::mem::size_of::<Self>(),
         }
     }
 

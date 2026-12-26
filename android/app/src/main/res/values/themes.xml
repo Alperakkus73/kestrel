@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.KestrelBrowser" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Theme.KestrelBrowser" parent="Theme.Material3.Dark.NoActionBar">
         <item name="colorPrimary">@color/kestrel_primary</item>
         <item name="colorOnPrimary">@color/kestrel_on_primary</item>
         <item name="colorPrimaryContainer">@color/kestrel_primary_container</item>
@@ -12,7 +12,7 @@
         <item name="colorOnSurface">@color/kestrel_on_surface</item>
         <item name="colorOnSurfaceVariant">@color/kestrel_on_surface_variant</item>
         <item name="colorOutline">@color/kestrel_outline</item>
-        <item name="android:statusBarColor">@color/kestrel_surface_bar</item>
+        <item name="android:statusBarColor">@color/kestrel_surface</item>
         <item name="android:navigationBarColor">@color/kestrel_surface_bar</item>
     </style>
 

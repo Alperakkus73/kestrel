@@ -85,8 +85,7 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let default_level = match cli.verbose {
@@ -110,7 +109,8 @@ async fn main() -> Result<()> {
             dark_mode,
             scroll_y,
         } => {
-            let report = run_browse(&BrowseOptions {
+            let rt = tokio::runtime::Runtime::new()?;
+            let report = rt.block_on(run_browse(&BrowseOptions {
                 input: url_or_query,
                 out_png: out,
                 width,
@@ -120,12 +120,12 @@ async fn main() -> Result<()> {
                 adblock,
                 dark_mode,
                 scroll_y,
-            })
-            .await?;
+            }))?;
             print_browse_report(&report);
         }
         Commands::DemoE2e { out_dir } => {
-            let report = run_demo_e2e(&out_dir).await?;
+            let rt = tokio::runtime::Runtime::new()?;
+            let report = rt.block_on(run_demo_e2e(&out_dir))?;
             print_demo_e2e_report(&report);
         }
         Commands::Bench { json_out, docs } => {

@@ -18,7 +18,9 @@ pub mod adblock;
 pub mod cache;
 pub mod client;
 pub mod cookies;
+pub mod cosmetic;
 pub mod doh;
+pub mod privacy;
 pub mod security;
 mod util;
 
@@ -34,7 +36,9 @@ pub use cookies::{
     Cookie, CookieStats, CookieStore, CookieStoreConfig, CookieStoreOutcome, SameSite,
     ThirdPartyCookiePolicy,
 };
+pub use cosmetic::CosmeticFilterEngine;
 pub use doh::{decode_dns_response, encode_dns_query, DohProvider, DohRecord, DohRecordType, DohResolver};
+pub use privacy::{is_tracking_param, strip_tracking_params};
 pub use security::{
     check_cors_preflight, check_cors_response, csp_set_allows_resource, format_origin,
     is_cors_simple_request, is_private_or_reserved_ip, is_same_origin, CorsDecision, CorsRequest,

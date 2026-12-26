@@ -3,7 +3,7 @@
 //! and concurrent mobile-capped subresource loader.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ahash::AHashSet;
@@ -51,7 +51,7 @@ pub struct NetClientConfig {
     pub cookie_config: CookieStoreConfig,
     /// Global web security policy (HSTS, Mixed-Content, optional SSRF defense).
     pub security_config: SecurityPolicyConfig,
-    /// Optional DNS-over-HTTPS provider.
+    /// Optional DNS-over-HTTPS provider (instantiated lazily on first DoH lookup).
     pub doh_provider: Option<DohProvider>,
     /// Maximum number of external stylesheets + images fetched by `fetch_page_with_subresources`.
     pub max_subresources: usize,
@@ -66,13 +66,13 @@ impl Default for NetClientConfig {
             accept_language: "en-US,en;q=0.9".to_string(),
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(20),
-            pool_idle_timeout: Duration::from_secs(60),
-            pool_max_idle_per_host: 6,
-            max_response_bytes: 16 * 1024 * 1024,
-            max_subresource_bytes: 4 * 1024 * 1024,
+            pool_idle_timeout: Duration::from_secs(30),
+            pool_max_idle_per_host: 4,
+            max_response_bytes: 8 * 1024 * 1024,
+            max_subresource_bytes: 2 * 1024 * 1024,
             max_redirects: 10,
             cache_dir: None,
-            cache_max_bytes: 64 * 1024 * 1024,
+            cache_max_bytes: 8 * 1024 * 1024,
             adblock_enabled: true,
             cookie_config: CookieStoreConfig::default(),
             security_config: SecurityPolicyConfig::default(),
@@ -84,6 +84,37 @@ impl Default for NetClientConfig {
 }
 
 impl NetClientConfig {
+    /// Ultra-low-RAM preset tuned for Android mobile devices:
+    /// - 4 MiB HTTP cache ceiling
+    /// - 2 MiB max main-document response body (1 MiB subresource cap)
+    /// - Small idle connection pool (`pool_max_idle_per_host = 2`, `pool_idle_timeout = 15s`)
+    /// - Compact cookie jar limits and lazy DoH initialization
+    pub fn mobile_low_ram() -> Self {
+        Self {
+            user_agent: DEFAULT_USER_AGENT.to_string(),
+            accept_language: "en-US,en;q=0.9".to_string(),
+            connect_timeout: Duration::from_secs(8),
+            request_timeout: Duration::from_secs(15),
+            pool_idle_timeout: Duration::from_secs(15),
+            pool_max_idle_per_host: 2,
+            max_response_bytes: 2 * 1024 * 1024,
+            max_subresource_bytes: 1024 * 1024,
+            max_redirects: 10,
+            cache_dir: None,
+            cache_max_bytes: 4 * 1024 * 1024,
+            adblock_enabled: true,
+            cookie_config: CookieStoreConfig {
+                third_party_policy: ThirdPartyCookiePolicy::Block,
+                max_cookies_per_domain: 32,
+                max_total_cookies: 1000,
+            },
+            security_config: SecurityPolicyConfig::default(),
+            doh_provider: None,
+            max_subresources: 16,
+            max_concurrent_subresources: 4,
+        }
+    }
+
     pub fn with_user_agent(mut self, ua: impl Into<String>) -> Self {
         self.user_agent = ua.into();
         self
@@ -117,6 +148,12 @@ impl NetClientConfig {
     pub fn with_timeouts(mut self, connect: Duration, request: Duration) -> Self {
         self.connect_timeout = connect;
         self.request_timeout = request;
+        self
+    }
+
+    pub fn with_pool_limits(mut self, max_idle_per_host: usize, idle_timeout: Duration) -> Self {
+        self.pool_max_idle_per_host = max_idle_per_host;
+        self.pool_idle_timeout = idle_timeout;
         self
     }
 
@@ -211,11 +248,14 @@ pub struct KestrelNetClient {
     cache: Arc<HttpCache>,
     cookies: Arc<CookieStore>,
     security: Arc<SecurityPolicy>,
-    doh: Option<Arc<DohResolver>>,
+    doh: Arc<OnceLock<Option<Arc<DohResolver>>>>,
 }
 
 impl KestrelNetClient {
     /// Builds a new [`KestrelNetClient`] from `config`.
+    ///
+    /// [`DohResolver`] is initialized lazily via `OnceLock` on first use so idle clients
+    /// do not allocate an extra TLS/HTTP client or DNS cache.
     pub fn new(config: NetClientConfig) -> KestrelResult<Self> {
         let adblock = Arc::new(AdBlockEngine::new());
         adblock.set_enabled(config.adblock_enabled);
@@ -225,16 +265,17 @@ impl KestrelNetClient {
         )?);
         let cookies = Arc::new(CookieStore::new(config.cookie_config.clone()));
         let security = Arc::new(SecurityPolicy::new(config.security_config.clone()));
-        let doh = match &config.doh_provider {
-            Some(provider) => Some(Arc::new(DohResolver::new(provider.clone())?)),
-            None => None,
-        };
-        Self::with_components(config, adblock, cache, cookies, security, doh)
+        Self::with_components(config, adblock, cache, cookies, security, None)
     }
 
     /// Builds a [`KestrelNetClient`] with default mobile-optimized configuration.
     pub fn with_defaults() -> KestrelResult<Self> {
         Self::new(NetClientConfig::default())
+    }
+
+    /// Builds a [`KestrelNetClient`] configured with [`NetClientConfig::mobile_low_ram()`].
+    pub fn mobile_low_ram() -> KestrelResult<Self> {
+        Self::new(NetClientConfig::mobile_low_ram())
     }
 
     /// Builds a [`KestrelNetClient`] reusing caller-provided shared subsystems.
@@ -262,6 +303,13 @@ impl KestrelNetClient {
             .build()
             .map_err(|e| KestrelError::Network(format!("failed to initialize HTTP client: {e}")))?;
 
+        let doh_cell = OnceLock::new();
+        if let Some(resolver) = doh {
+            let _ = doh_cell.set(Some(resolver));
+        } else if config.doh_provider.is_none() {
+            let _ = doh_cell.set(None);
+        }
+
         Ok(Self {
             http,
             config: Arc::new(config),
@@ -269,7 +317,7 @@ impl KestrelNetClient {
             cache,
             cookies,
             security,
-            doh,
+            doh: Arc::new(doh_cell),
         })
     }
 
@@ -297,10 +345,25 @@ impl KestrelNetClient {
         &self.security
     }
 
-    /// Returns the optional [`DohResolver`] if configured.
+    /// Returns the optional [`DohResolver`], lazily initializing it on first call if
+    /// `config.doh_provider` is configured.
     #[inline]
     pub fn doh(&self) -> Option<&Arc<DohResolver>> {
-        self.doh.as_ref()
+        self.doh
+            .get_or_init(|| {
+                self.config
+                    .doh_provider
+                    .as_ref()
+                    .and_then(|provider| DohResolver::new(provider.clone()).ok())
+                    .map(Arc::new)
+            })
+            .as_ref()
+    }
+
+    /// Returns `true` if the lazy [`DohResolver`] has already been instantiated.
+    #[inline]
+    pub fn is_doh_initialized(&self) -> bool {
+        self.doh.get().and_then(|opt| opt.as_ref()).is_some()
     }
 
     /// Returns the active [`NetClientConfig`].
@@ -321,12 +384,41 @@ impl KestrelNetClient {
         self.adblock.is_enabled()
     }
 
+    /// Immediately trims in-memory caches for mobile memory pressure (`Android onTrimMemory`):
+    /// - Evicts the in-memory HTTP LRU cache (leaving persistent `redb` disk caches intact)
+    /// - Clears the DoH DNS cache if DoH was initialized (never initializes DoH eagerly)
+    /// - Prunes expired cookies and expired dynamic HSTS entries
+    pub fn trim_memory(&self) {
+        let _ = self.cache.trim_memory();
+        if let Some(Some(doh)) = self.doh.get() {
+            doh.clear_cache();
+        }
+        let _ = self.cookies.prune_expired();
+        let _ = self.security.prune_expired_hsts();
+    }
+
+    /// Returns the estimated RAM footprint of all networking subsystems owned by this client
+    /// (adblock engine, in-memory HTTP cache, cookie jar, HSTS store, and DoH cache if initialized).
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let doh_bytes = self
+            .doh
+            .get()
+            .and_then(|opt| opt.as_ref())
+            .map_or(0, |d| d.estimated_memory_bytes());
+        std::mem::size_of::<Self>()
+            + self.adblock.estimated_memory_bytes()
+            + self.cache.estimated_memory_bytes()
+            + self.cookies.estimated_memory_bytes()
+            + self.security.estimated_memory_bytes()
+            + doh_bytes
+    }
+
     /// Clears HTTP cache, cookies, dynamic HSTS state, and DoH cache.
     pub fn clear_browsing_data(&self) -> KestrelResult<()> {
         self.cache.clear()?;
         self.cookies.clear();
         self.security.clear_dynamic_hsts();
-        if let Some(ref doh) = self.doh {
+        if let Some(Some(doh)) = self.doh.get() {
             doh.clear_cache();
         }
         Ok(())
@@ -783,7 +875,7 @@ impl KestrelNetClient {
             return Ok(());
         }
 
-        let ips: Vec<std::net::IpAddr> = if let Some(ref doh) = self.doh {
+        let ips: Vec<std::net::IpAddr> = if let Some(doh) = self.doh() {
             doh.resolve(clean).await?
         } else {
             let port = url.port_or_known_default().unwrap_or(80);

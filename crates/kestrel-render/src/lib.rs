@@ -18,11 +18,12 @@ pub mod rasterizer;
 pub use bidi::{contains_bidi_or_rtl, reorder_visual_line, VisualLine};
 pub use font::{
     CachedGlyph, FontEngine, FontSlot, FontStyle, GlyphCacheKey, GlyphCacheStats, LineMetrics,
-    MeasuredText, DEFAULT_GLYPH_CACHE_CAPACITY,
+    MeasuredText, DEFAULT_GLYPH_CACHE_CAPACITY, MAX_FALLBACK_FONT_BYTES, MAX_PRIMARY_FONT_BYTES,
+    MOBILE_GLYPH_CACHE_CAPACITY,
 };
 pub use image_cache::{
     premultiply_rgba_in_place, unpremultiply_rgba_in_place, ImageCache, ImageCacheStats,
-    DEFAULT_IMAGE_CACHE_MAX_BYTES,
+    DEFAULT_IMAGE_CACHE_MAX_BYTES, MOBILE_IMAGE_CACHE_MAX_BYTES,
 };
 pub use kestrel_types::{
     Color, DisplayCommand, DisplayList, FrameRasterizer, ImageData, ImageStore, KestrelError,
@@ -30,7 +31,7 @@ pub use kestrel_types::{
 };
 pub use rasterizer::{
     encode_frame_png, save_frame_png, save_rgba_png, ImageFilterMode, KestrelRenderer,
-    RenderStats, RendererConfig,
+    RenderStats, RendererConfig, MOBILE_MAX_SOFTWARE_DPR,
 };
 
 #[cfg(test)]
@@ -864,5 +865,282 @@ mod tests {
         assert!(warm_stats.glyph_cache_hits > 500);
         // Renderer total RAM (780x1688 RGBA framebuffer + loaded font + glyph cache) stays well under 10 MiB!
         assert!(renderer.estimated_memory_bytes() < 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn mobile_low_ram_starts_under_100_kib_and_loads_fonts_lazily() {
+        let cfg = RendererConfig::mobile_low_ram();
+        assert_eq!(cfg.image_cache_max_bytes, 8 * 1024 * 1024);
+        assert_eq!(cfg.glyph_cache_capacity, 1024);
+        assert!((cfg.max_software_dpr - 1.5).abs() < f32::EPSILON);
+        assert!(cfg.lazy_fonts);
+
+        let mut renderer = KestrelRenderer::new_mobile_low_ram();
+        // Truly lazy: 0 bytes of fonts, 0 bytes of Pixmap/Mask, 0 bytes of ImageCache!
+        let idle_bytes = renderer.estimated_memory_bytes();
+        assert!(
+            idle_bytes < 100 * 1024,
+            "new_mobile_low_ram() must start under 100 KiB, got {idle_bytes} bytes"
+        );
+        assert_eq!(idle_bytes, 0);
+        assert!(renderer.font_engine().loaded_font_names().is_empty());
+        assert_eq!(renderer.font_engine().cache_stats().entries, 0);
+        assert_eq!(renderer.font_engine().cache_stats().capacity, 1024);
+        assert_eq!(renderer.image_cache().max_bytes(), 8 * 1024 * 1024);
+
+        // Standalone FontEngine::new_lazy also starts at 0 bytes until first measure_text.
+        let mut lazy_fonts = FontEngine::new_lazy(MOBILE_GLYPH_CACHE_CAPACITY);
+        assert_eq!(lazy_fonts.estimated_memory_bytes(), 0);
+        assert!(lazy_fonts.loaded_font_names().is_empty());
+
+        let (w, h, lines) = lazy_fonts.measure_text("İstanbul Kestrel", 16.0, false, 300.0);
+        assert!(w > 0.0 && h > 0.0 && !lines.is_empty());
+        // If lightweight system fonts exist on host, primary face loaded lazily and stayed <= 2 MiB!
+        if lazy_fonts.has_system_fonts() {
+            assert!(!lazy_fonts.loaded_font_names().is_empty());
+            assert!(
+                lazy_fonts.estimated_memory_bytes() <= MAX_PRIMARY_FONT_BYTES,
+                "lazy primary font exceeded 2 MiB cap: {} bytes",
+                lazy_fonts.estimated_memory_bytes()
+            );
+        }
+
+        // Rendering shapes only (no text) in mobile_low_ram must STILL not load any fonts!
+        let vp = Viewport::new(100, 100, 1.0);
+        let mut dl = DisplayList::new(vp, Color::WHITE);
+        dl.push(DisplayCommand::FillRect {
+            rect: Rect::new(5.0, 5.0, 20.0, 20.0),
+            color: Color::LINK_BLUE,
+        });
+        let mut buf = vec![0u8; 100 * 100 * 4];
+        let (rw, rh) = renderer
+            .rasterize_into_slice(&dl, &ImageStore::new(), vp, 0.0, 0.0, 1.0, &mut buf)
+            .expect("shape-only zero-copy render");
+        assert_eq!((rw, rh), (100, 100));
+        assert!(renderer.font_engine().loaded_font_names().is_empty());
+        assert_eq!(renderer.estimated_memory_bytes(), 0);
+    }
+
+    #[test]
+    fn font_engine_rejects_oversized_font_files_via_metadata_before_read() {
+        let dir = std::env::temp_dir();
+        let huge_primary = dir.join(format!("kestrel_huge_primary_{}.ttf", std::process::id()));
+        let huge_fallback = dir.join(format!("kestrel_huge_fallback_{}.ttf", std::process::id()));
+
+        // Create sparse/oversized dummy files (> 2 MiB primary cap, > 4 MiB fallback cap).
+        {
+            let f1 = std::fs::File::create(&huge_primary).expect("create huge primary");
+            f1.set_len((MAX_PRIMARY_FONT_BYTES as u64) + 64 * 1024)
+                .expect("set_len primary");
+            let f2 = std::fs::File::create(&huge_fallback).expect("create huge fallback");
+            f2.set_len((MAX_FALLBACK_FONT_BYTES as u64) + 64 * 1024)
+                .expect("set_len fallback");
+        }
+
+        let mut fonts = FontEngine::new_fallback_only(256);
+        let loaded_primary = fonts
+            .load_font_path_capped(FontSlot::Regular, &huge_primary, MAX_PRIMARY_FONT_BYTES)
+            .expect("capped primary check must not error");
+        let loaded_fallback = fonts
+            .add_fallback_font_path_capped(&huge_fallback, MAX_FALLBACK_FONT_BYTES)
+            .expect("capped fallback check must not error");
+
+        let _ = std::fs::remove_file(&huge_primary);
+        let _ = std::fs::remove_file(&huge_fallback);
+
+        assert!(
+            !loaded_primary,
+            "primary font > 2 MiB must be skipped before fs::read"
+        );
+        assert!(
+            !loaded_fallback,
+            "fallback font > 4 MiB must be skipped before fs::read"
+        );
+        assert_eq!(fonts.estimated_memory_bytes(), 0);
+    }
+
+    #[test]
+    fn trim_memory_and_trim_memory_aggressive_release_all_caches_near_zero_and_recover() {
+        let vp = Viewport::new(390, 844, 3.0);
+        let mut dl = DisplayList::new(vp, Color::WHITE);
+        // Trigger clip mask allocation via clipped BorderRadius, plus regular/bold/mono text + image!
+        dl.push(DisplayCommand::PushClip {
+            rect: Rect::new(10.0, 10.0, 300.0, 200.0),
+        });
+        dl.push(DisplayCommand::BorderRadius {
+            rect: Rect::new(0.0, 0.0, 350.0, 220.0),
+            radii: [18.0; 4],
+            fill: Some(Color::rgb(240, 245, 255)),
+            stroke: Some((Color::LINK_BLUE, 2.0)),
+        });
+        dl.push(DisplayCommand::DrawText {
+            rect: Rect::new(20.0, 20.0, 260.0, 40.0),
+            text: "İstanbul Regular".into(),
+            color: Color::TEXT_PRIMARY,
+            font_size: 18.0,
+            font_weight: 400,
+            italic: false,
+            underline: false,
+            monospace: false,
+            line_height: 24.0,
+        });
+        dl.push(DisplayCommand::DrawText {
+            rect: Rect::new(20.0, 65.0, 260.0, 40.0),
+            text: "Bold & Mono Trim Test".into(),
+            color: Color::BLACK,
+            font_size: 16.0,
+            font_weight: 700,
+            italic: false,
+            underline: false,
+            monospace: true,
+            line_height: 22.0,
+        });
+        dl.push(DisplayCommand::PopClip);
+
+        let mut renderer = KestrelRenderer::new_mobile_low_ram();
+        let png = encode_test_image(64, 64, [20, 120, 220, 255], image::ImageFormat::Png);
+        renderer
+            .image_cache_mut()
+            .decode_and_insert("banner", &png, None)
+            .expect("insert image");
+
+        // Allocate Pixmap + Mask + Fonts + Glyphs + ImageCache via rasterize_frame.
+        let frame_before = renderer
+            .rasterize_frame(&dl, &ImageStore::new(), vp, 0.0, 1.0)
+            .expect("render before trim");
+        // 390x844 @ 3.0x capped to 1.5x => 585x1266 (4x smaller than 1170x2532!)
+        assert_eq!(frame_before.width, 585);
+        assert_eq!(frame_before.height, 1266);
+        let peak_bytes = renderer.estimated_memory_bytes();
+        assert!(
+            peak_bytes > 2 * 1024 * 1024,
+            "expected >2 MiB peak with Pixmap+Mask+Fonts, got {peak_bytes}"
+        );
+
+        // Standard trim_memory releases Pixmap, Mask, ImageCache, glyph cache, and secondary fonts.
+        renderer.trim_memory();
+        let after_trim = renderer.estimated_memory_bytes();
+        assert_eq!(renderer.image_cache().current_bytes(), 0);
+        assert_eq!(renderer.font_engine().cache_stats().entries, 0);
+        assert!(
+            after_trim < peak_bytes / 2,
+            "trim_memory should slash RAM: peak={peak_bytes}, after={after_trim}"
+        );
+
+        // Aggressive trim releases ALL disk-backed fonts too, dropping back to 0 bytes!
+        renderer.trim_memory_aggressive();
+        let after_aggressive = renderer.estimated_memory_bytes();
+        assert_eq!(
+            after_aggressive, 0,
+            "trim_memory_aggressive must drop renderer caches back to 0 bytes, got {after_aggressive}"
+        );
+
+        // Rendering again after aggressive trim must transparently reload fonts and produce identical pixels!
+        let frame_after = renderer
+            .rasterize_frame(&dl, &ImageStore::new(), vp, 0.0, 1.0)
+            .expect("render after aggressive trim");
+        assert_eq!(frame_after.width, frame_before.width);
+        assert_eq!(frame_after.height, frame_before.height);
+        assert_eq!(frame_after.rgba, frame_before.rgba);
+    }
+
+    #[test]
+    fn rasterize_into_slice_matches_rasterize_rgba_pixel_for_pixel_zero_copy() {
+        let vp = Viewport::new(240, 160, 2.0);
+        let mut store = ImageStore::new();
+        let img_png = encode_test_image(24, 16, [10, 180, 90, 255], image::ImageFormat::Png);
+        store.insert(
+            "thumb".into(),
+            ImageCache::decode_bytes(&img_png, None).expect("decode thumb"),
+        );
+
+        // Test BOTH opaque background AND transparent background (unpremultiply path)!
+        for bg in [Color::WHITE, Color::TRANSPARENT] {
+            let mut dl = DisplayList::new(vp, bg);
+            dl.push(DisplayCommand::PushClip {
+                rect: Rect::new(8.0, 8.0, 224.0, 144.0),
+            });
+            dl.push(DisplayCommand::FillRect {
+                rect: Rect::new(12.0, 12.0, 90.0, 40.0),
+                color: Color::rgba(220, 60, 80, 180),
+            });
+            dl.push(DisplayCommand::BorderRadius {
+                rect: Rect::new(110.0, 12.0, 110.0, 50.0),
+                radii: [14.0, 14.0, 14.0, 14.0],
+                fill: Some(Color::rgb(26, 115, 232)),
+                stroke: Some((Color::rgb(12, 42, 96), 2.0)),
+            });
+            dl.push(DisplayCommand::DrawText {
+                rect: Rect::new(16.0, 66.0, 200.0, 32.0),
+                text: "İstanbul • مرحبا 2026".into(),
+                color: Color::TEXT_PRIMARY,
+                font_size: 16.0,
+                font_weight: 700,
+                italic: false,
+                underline: true,
+                monospace: false,
+                line_height: 22.0,
+            });
+            dl.push(DisplayCommand::DrawImage {
+                rect: Rect::new(16.0, 102.0, 60.0, 40.0),
+                image_key: "thumb".into(),
+                alt: "Thumb".into(),
+                natural_width: 24,
+                natural_height: 16,
+            });
+            dl.push(DisplayCommand::PopClip);
+
+            let mut ref_renderer = KestrelRenderer::new_mobile_low_ram();
+            let expected_rgba = ref_renderer
+                .rasterize_rgba_with_zoom(&dl, &store, vp, 4.0, 6.0, 1.25)
+                .expect("reference rasterize");
+            let expected_stats = ref_renderer.last_frame_stats();
+
+            let mut zero_copy_renderer = KestrelRenderer::new_mobile_low_ram();
+            let (ew, eh) = zero_copy_renderer.effective_physical_size(vp);
+            assert_eq!((ew, eh), (expected_stats.physical_width, expected_stats.physical_height));
+
+            // Undersized buffer must return a clean error instead of panicking.
+            let mut too_small = vec![0u8; 64];
+            assert!(zero_copy_renderer
+                .rasterize_into_slice(&dl, &store, vp, 4.0, 6.0, 1.25, &mut too_small)
+                .is_err());
+
+            // Pre-allocated caller buffer (slightly larger than needed, like a reused JNI DirectByteBuffer).
+            let needed = (ew as usize) * (eh as usize) * 4;
+            let mut direct_buf = vec![0xAAu8; needed + 128];
+            let (got_w, got_h) = zero_copy_renderer
+                .rasterize_into_slice(&dl, &store, vp, 4.0, 6.0, 1.25, &mut direct_buf)
+                .expect("zero-copy rasterize_into_slice");
+
+            assert_eq!((got_w, got_h), (ew, eh));
+            assert_eq!(
+                &direct_buf[..needed],
+                expected_rgba.as_slice(),
+                "rasterize_into_slice must be bit-for-bit identical to rasterize_rgba_with_zoom (bg={bg:?})"
+            );
+            // Trailing guard bytes untouched.
+            assert!(direct_buf[needed..].iter().all(|&b| b == 0xAA));
+
+            // Zero-copy path must NOT allocate internal Pixmap (renderer RAM << reference renderer with Pixmap!).
+            assert!(
+                zero_copy_renderer.estimated_memory_bytes() + needed
+                    <= ref_renderer.estimated_memory_bytes() + 4096,
+                "zero-copy renderer should not retain an internal Pixmap copy"
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_low_ram_caps_software_dpr_to_cut_framebuffer_ram() {
+        let mut mobile = KestrelRenderer::new_mobile_low_ram();
+        let vp_3x = Viewport::new(360, 800, 3.0); // 1080x2400 raw = 10.37 MB
+        let vp_4x = Viewport::new(360, 800, 4.0); // 1440x3200 raw = 18.43 MB
+
+        assert_eq!(mobile.effective_physical_size(vp_3x), (540, 1200)); // 2.59 MB (4x smaller!)
+        assert_eq!(mobile.effective_physical_size(vp_4x), (540, 1200)); // 2.59 MB (7.1x smaller!)
+
+        mobile.set_max_software_dpr(2.0);
+        assert_eq!(mobile.effective_physical_size(vp_3x), (720, 1600));
     }
 }

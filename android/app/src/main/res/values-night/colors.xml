@@ -1,24 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="kestrel_primary">#60A5FA</color>
-    <color name="kestrel_on_primary">#0B1220</color>
-    <color name="kestrel_primary_container">#1E3A8A</color>
-    <color name="kestrel_on_primary_container">#DBEAFE</color>
+    <color name="kestrel_primary">#38BDF8</color>
+    <color name="kestrel_on_primary">#082F49</color>
+    <color name="kestrel_primary_container">#0C4A6E</color>
+    <color name="kestrel_on_primary_container">#E0F2FE</color>
 
-    <color name="kestrel_secondary">#38BDF8</color>
-    <color name="kestrel_on_secondary">#082F49</color>
+    <color name="kestrel_secondary">#34D399</color>
+    <color name="kestrel_on_secondary">#064E3B</color>
 
     <color name="kestrel_surface">#0B1120</color>
     <color name="kestrel_surface_bar">#111827</color>
     <color name="kestrel_surface_omnibox">#1E293B</color>
     <color name="kestrel_on_surface">#F1F5F9</color>
     <color name="kestrel_on_surface_variant">#94A3B8</color>
-    <color name="kestrel_outline">#334155</color>
+    <color name="kestrel_outline">#293548</color>
+
+    <color name="kestrel_start_bg">#0B1120</color>
+    <color name="kestrel_start_card">#131D33</color>
+    <color name="kestrel_start_card_stroke">#24324A</color>
+    <color name="kestrel_start_badge_bg">#112034</color>
 
     <color name="kestrel_shield_active">#34D399</color>
     <color name="kestrel_shield_active_bg">#064E3B</color>
     <color name="kestrel_shield_inactive">#94A3B8</color>
     <color name="kestrel_shield_inactive_bg">#1E293B</color>
+
+    <color name="kestrel_mode_web_bg">#0C3B5E</color>
+    <color name="kestrel_mode_web_fg">#38BDF8</color>
+    <color name="kestrel_mode_lite_bg">#451A03</color>
+    <color name="kestrel_mode_lite_fg">#FBBF24</color>
+
+    <color name="kestrel_desktop_bg">#312E81</color>
+    <color name="kestrel_desktop_fg">#A5B4FC</color>
+
+    <color name="kestrel_hibernated_bg">#1E293B</color>
+    <color name="kestrel_hibernated_fg">#94A3B8</color>
 
     <color name="kestrel_hud_bg">#EB020617</color>
     <color name="kestrel_hud_text">#F8FAFC</color>

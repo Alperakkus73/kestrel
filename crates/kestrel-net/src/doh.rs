@@ -85,6 +85,7 @@ pub struct DohResolver {
     endpoint: String,
     client: reqwest::Client,
     cache: Mutex<LruCache<String, CachedDnsEntry>>,
+    cache_cap: NonZeroUsize,
     use_wire_format: bool,
 }
 
@@ -104,6 +105,8 @@ impl DohResolver {
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout)
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(15))
             .user_agent("Kestrel-DoH/1.0")
             .build()
             .map_err(|e| KestrelError::Network(format!("failed to build DoH client: {e}")))?;
@@ -112,6 +115,7 @@ impl DohResolver {
             endpoint,
             client,
             cache: Mutex::new(LruCache::new(cap)),
+            cache_cap: cap,
             use_wire_format,
         })
     }
@@ -263,14 +267,30 @@ impl DohResolver {
         }
     }
 
-    /// Clears the in-memory DoH response cache.
+    /// Clears the in-memory DoH response cache and releases internal bucket capacity.
     pub fn clear_cache(&self) {
-        self.cache.lock().clear();
+        let mut guard = self.cache.lock();
+        *guard = LruCache::new(self.cache_cap);
     }
 
     /// Returns the number of cached hostnames.
     pub fn cached_len(&self) -> usize {
         self.cache.lock().len()
+    }
+
+    /// Returns the estimated heap + struct RAM footprint of this [`DohResolver`] in bytes.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        let guard = self.cache.lock();
+        let entry_bytes: usize = guard
+            .iter()
+            .map(|(k, v)| {
+                k.capacity()
+                    + v.ips.capacity() * std::mem::size_of::<IpAddr>()
+                    + std::mem::size_of::<CachedDnsEntry>()
+                    + 64
+            })
+            .sum();
+        std::mem::size_of::<Self>() + self.endpoint.capacity() + entry_bytes
     }
 }
 
