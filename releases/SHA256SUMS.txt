@@ -1,0 +1,1 @@
+37cd5ef3deecaa9c575c06268ac9748d668f5cc92e595539765c34d5bf163d35  kestrel-v0.3.0-kestrel-js-debug.apk

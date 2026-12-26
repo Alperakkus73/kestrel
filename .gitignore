@@ -12,6 +12,7 @@
 /android/*.iml
 /android/app/src/main/jniLibs/
 *.apk
+!/releases/*.apk
 *.aab
 *.ap_
 *.dex
