@@ -38,13 +38,15 @@ updated: 2026-12-26
 | **Monomorfik Own + Proto IC İsabeti** | **%99.975** (`19.996` / `20.001`) | — | Öz-özellik + 1-hop prototip + `Array.length` |
 | **Aktif JS DOM Sayfa RAM** | **93.8 KiB** (**0 OS worker**) | 1.030.5 KiB (+1 worker) | **11.0× daha hafif** |
 | **`hibernate_js()` Süresi** | **0.020 ms** (`-87.3 KiB`) | 0.45 ms (`-1.00 MiB`) | **22.5× daha hızlı uyutma** |
+| **Android `arm64-v8a` `.so`** | **6.32 MiB** (`0` Boa, `0` C++, `23/23` JNI) | 9.2 MiB (v2 Boa ile) | **-2.88 MiB (-31.3% — `<7 MiB` hedefi aşıldı!)** |
+| **Android `x86_64` `.so`** | **7.21 MiB** (`0` Boa, `0` C++, `23/23` JNI) | 10.7 MiB (v2 Boa ile) | **-3.49 MiB (-32.6%)** |
+| **Android Dual-ABI APK** | **19.15 MiB** (`0.3.0-kestrel-js-dev`) | 26.4 MiB (v2 Boa ile) | **-7.25 MiB (-27.5% küçülme!)** |
 | **Toplam Workspace Testi** | **153 / 153 PASS** | 130 / 130 PASS (v2) | +23 test (22 `kestrel-js` + 1 lockstep) |
 
 - Diğer v2.1 `--release` doğrulamaları: Boşta çekirdek `68.86 KiB`, Ön-Lite `VmRSS` `6.63 MiB`, YT+Reddit Shield `48/48 (%100)` @ `441.7 ns`, Lite render `3.15 ms (318 FPS)` / trim `0 B`, 4-shard arama `4.243 belge/sn` (P50 `1.92 ms` / P99 `3.07 ms`), `demo-e2e` `743.03 ms` (`10/10 PASS`).
 
 ---
 
-## Sıradaki Hedef Satır (v3 — `boa_engine` Kaldırma + Test262 + ARM64 Baseline JIT)
-- `boa_engine` workspace bağımlılığı kaldırıldığında `libkestrel_android.so` (`arm64-v8a`) hedefi: **`< 7.0 MiB`**
+## Sıradaki Hedef Satır (v3 — Test262 + Web API'ler + ARM64 Baseline JIT)
 - Polimorfik IC (4 girişli PIC) + ARM64 Baseline JIT ile sıcak döngü hedefi: **`< 2.0 ms`** (>7× vs Boa)
-- Resmi TC39 Test262 otomatik uyumluluk raporu + `fetch`/`URL`/`MutationObserver` Web API genişlemesi
+- Resmi TC39 Test262 otomatik uyumluluk raporu + ES Modules (`import`/`export`), `TypedArray`, `WeakMap` + `fetch`/`URL`/`MutationObserver`/EventLoop Web API genişlemesi

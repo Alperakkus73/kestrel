@@ -216,7 +216,7 @@
       "fromSide": "bottom",
       "toNode": "node-kestrel-android",
       "toSide": "top",
-      "label": "cdylib 9.2 MiB"
+      "label": "cdylib 6.32 MiB (0 Boa)"
     },
     {
       "id": "edge-android-net",

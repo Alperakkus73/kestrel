@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Arena DOM, CSS cascade, Taffy layout, and Boa JavaScript browser engine for Kestrel"
+description = "Arena DOM, CSS cascade, Taffy layout, and kestrel-js JavaScript browser engine for Kestrel"
+
+[features]
+default = ["boa-legacy"]
+boa-legacy = ["dep:boa_engine"]
 
 [dependencies]
 kestrel-types.workspace = true
@@ -14,7 +18,7 @@ markup5ever.workspace = true
 tendril.workspace = true
 cssparser.workspace = true
 taffy.workspace = true
-boa_engine.workspace = true
+boa_engine = { workspace = true, optional = true }
 url.workspace = true
 ahash.workspace = true
 tracing.workspace = true

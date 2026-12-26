@@ -23,7 +23,7 @@ license = "Apache-2.0 OR MIT"
 kestrel-types = { path = "crates/kestrel-types" }
 kestrel-net = { path = "crates/kestrel-net" }
 kestrel-js = { path = "crates/kestrel-js" }
-kestrel-engine = { path = "crates/kestrel-engine" }
+kestrel-engine = { path = "crates/kestrel-engine", default-features = false }
 kestrel-render = { path = "crates/kestrel-render" }
 kestrel-search-core = { path = "crates/kestrel-search-core" }
 kestrel-crawler = { path = "crates/kestrel-crawler" }

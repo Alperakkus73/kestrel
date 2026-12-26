@@ -18,7 +18,7 @@ path = "src/main.rs"
 kestrel-types.workspace = true
 kestrel-js.workspace = true
 kestrel-net.workspace = true
-kestrel-engine.workspace = true
+kestrel-engine = { workspace = true, features = ["boa-legacy"] }
 kestrel-render.workspace = true
 kestrel-search-core.workspace = true
 kestrel-crawler.workspace = true

@@ -16,9 +16,10 @@ version: v2.1-kestrel-js
 | :--- | :--- | :--- |
 | **Rust Testleri (9 Crate)** | `cargo test --workspace` | **153 / 153 PASS** (`0` fail, `0` ignored) |
 | **Strict Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` | **0 uyarı** (EXIT 0) |
-| **Android ARM64 Check** | `cargo check -p kestrel-android --target aarch64-linux-android` | **0 hata, 0 uyarı** (EXIT 0) |
+| **Native `.so` (`arm64-v8a`)** | `./android/build_android.sh` (`release-android`, Boa'sız!) | **6.32 MiB** (`6.62 MB`), `0x4000` 16 KB, **23/23 JNI**, `0` C++ |
+| **Native `.so` (`x86_64`)** | `./android/build_android.sh` (`release-android`, Boa'sız!) | **7.21 MiB** (`7.56 MB`), `0x4000` 16 KB, **23/23 JNI**, `0` C++ |
+| **Android Hibrit APK (`v0.3.0-kestrel-js`)** | `:app:assembleDebug` (dual-ABI, `versionCode=3`) | **19.15 MiB** (`20.08 MB`, v2 `26.4 MiB`'dan **-7.25 MiB!**) |
 | **Obsidian Brain Integrity** | `python3 scripts/verify_vault.py` | **0 kırık link, 0 yetim not** |
-| **Android Hibrit APK (v2)** | `./android/build_android.sh --skip-rust` | **26.4 MiB** (`app-debug.apk`, dual-ABI, 23/23 JNI) |
 | **Çevrimdışı E2E Demo** | `kestrel-cli demo-e2e` (`--release`, `kestrel-js` varsayılan!) | **743.03 ms**, **10 / 10 assertion PASS** |
 
 ---

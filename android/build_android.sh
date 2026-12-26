@@ -12,7 +12,7 @@ ANDROID_DIR="${SCRIPT_DIR}"
 JNILIBS_DIR="${ANDROID_DIR}/app/src/main/jniLibs"
 
 ANDROID_API="${ANDROID_API:-26}"
-RUST_PROFILE="release"
+RUST_PROFILE="release-android"
 GRADLE_TASK="assembleDebug"
 BUILD_ABIS="all"
 SKIP_RUST=0
@@ -24,7 +24,7 @@ Usage: ./build_android.sh [options]
 
 Options:
   --abi <all|arm64-v8a|x86_64>   Target Android ABI(s) to compile (default: all)
-  --rust-debug                   Build Rust cdylib in debug profile (default: release)
+  --rust-debug                   Build Rust cdylib in debug profile (default: release-android)
   --apk-release                  Run Gradle :app:assembleRelease (default: assembleDebug)
   --skip-rust                    Skip Rust cross-compilation and run Gradle only
   --no-strip                     Do not strip debug symbols from libkestrel_android.so
@@ -124,6 +124,8 @@ if [[ "${SKIP_RUST}" -eq 0 ]]; then
     CARGO_FLAGS=(-p kestrel-android --lib)
     if [[ "${RUST_PROFILE}" == "release" ]]; then
         CARGO_FLAGS+=(--release)
+    elif [[ "${RUST_PROFILE}" != "debug" ]]; then
+        CARGO_FLAGS+=(--profile "${RUST_PROFILE}")
     fi
 
     build_target() {

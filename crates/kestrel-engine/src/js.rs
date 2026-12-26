@@ -1,33 +1,49 @@
-//! Sandboxed pure-Rust JavaScript execution (`JsRuntime` & `JsPageHandle`) powered by `boa_engine 0.20`.
+//! Sandboxed pure-Rust JavaScript execution (`JsRuntime` & `JsPageHandle`) powered by `kestrel-js`
+//! (default, zero OS threads, ~60-90 KiB/page) with optional `boa_engine 0.20` lockstep fallback
+//! (`feature = "boa-legacy"`).
 //!
 //! Features:
 //! - Strict `RuntimeLimits` budget guard (`loop_iteration_limit`, `recursion_limit`, `stack_size_limit`)
 //!   so hostile infinite loops abort cleanly without freezing the mobile UI.
 //! - Zero-`unsafe` Web DOM bindings (`console`, `document`, `Element`, `style` Proxy, `classList`,
 //!   `addEventListener("click", ...)`, `window`, `navigator`, `location`, `localStorage`).
-//! - `JsRuntime` for direct single-threaded execution AND `JsPageHandle` (`Send + Sync`, backed by
-//!   one lazy process-wide JS thread) so `EnginePage` can live inside `Mutex<Tab>` across threads
-//!   while preserving live stateful JS closures for interactive click events!
+//! - `JsRuntime` for direct single-threaded execution AND `JsPageHandle` (`Send + Sync`, inline
+//!   `Mutex` under `kestrel-js` with zero background worker threads).
 
+#[cfg(feature = "boa-legacy")]
 use std::cell::RefCell;
+#[cfg(feature = "boa-legacy")]
 use std::collections::HashMap;
+#[cfg(feature = "boa-legacy")]
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex};
+#[cfg(feature = "boa-legacy")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "boa-legacy")]
+use std::sync::mpsc;
+use std::sync::Mutex;
+#[cfg(feature = "boa-legacy")]
 use std::time::Instant;
 
 use ahash::AHashMap;
+#[cfg(feature = "boa-legacy")]
 use boa_engine::gc::GcRefCell;
+#[cfg(feature = "boa-legacy")]
 use boa_engine::object::builtins::JsArray;
+#[cfg(feature = "boa-legacy")]
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
+#[cfg(feature = "boa-legacy")]
 use boa_engine::property::Attribute;
+#[cfg(feature = "boa-legacy")]
 use boa_engine::{
     js_string, Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, Source,
 };
 use kestrel_types::{KestrelError, KestrelResult, Viewport};
+#[cfg(feature = "boa-legacy")]
 use url::Url;
 
+#[cfg(feature = "boa-legacy")]
 use crate::css::parse_inline_declarations;
 use crate::dom::{ArenaDom, NodeId};
 use crate::kestrel_js_bridge::KestrelJsRuntime;
@@ -37,6 +53,7 @@ pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Kestrel/0.1 Mobile Safari/537.36";
 
 /// Sentinel key representing `window` in the event-listener registry.
+#[cfg(feature = "boa-legacy")]
 const WINDOW_EVENT_KEY: u32 = u32::MAX;
 
 /// Selects which pure-Rust ECMAScript engine powers `JsRuntime` and `JsPageHandle`.
@@ -107,6 +124,7 @@ pub struct JsExecReport {
 }
 
 /// Shared Rust-side bridge accessed by Boa native functions via a unique context ID.
+#[cfg(feature = "boa-legacy")]
 struct DomBridge {
     dom: Option<ArenaDom>,
     dom_mutated: bool,
@@ -117,15 +135,19 @@ struct DomBridge {
     propagation_stopped: bool,
 }
 
+#[cfg(feature = "boa-legacy")]
 type ListenerMap = GcRefCell<HashMap<(u32, String), Vec<JsObject>>>;
 
+#[cfg(feature = "boa-legacy")]
 static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "boa-legacy")]
 thread_local! {
     static ACTIVE_BRIDGES: RefCell<HashMap<u64, Rc<RefCell<DomBridge>>>> =
         RefCell::new(HashMap::new());
 }
 
+#[cfg(feature = "boa-legacy")]
 fn with_bridge<R>(
     context: &Context,
     f: impl FnOnce(&mut DomBridge) -> JsResult<R>,
@@ -143,6 +165,7 @@ fn with_bridge<R>(
     f(&mut bridge)
 }
 
+#[cfg(feature = "boa-legacy")]
 fn with_dom<R>(context: &Context, f: impl FnOnce(&ArenaDom) -> R) -> JsResult<R> {
     with_bridge(context, |bridge| {
         let dom = bridge
@@ -153,6 +176,7 @@ fn with_dom<R>(context: &Context, f: impl FnOnce(&ArenaDom) -> R) -> JsResult<R>
     })
 }
 
+#[cfg(feature = "boa-legacy")]
 fn with_dom_mut<R>(
     context: &Context,
     mark_mutated: bool,
@@ -173,6 +197,7 @@ fn with_dom_mut<R>(
 
 enum JsRuntimeBackend {
     Kestrel(Box<KestrelJsRuntime>),
+    #[cfg(feature = "boa-legacy")]
     Boa {
         context_id: u64,
         context: Box<Context>,
@@ -180,8 +205,8 @@ enum JsRuntimeBackend {
     },
 }
 
-/// Direct synchronous per-page JavaScript runtime supporting both `kestrel-js` (default)
-/// and `boa_engine 0.20` (lockstep fallback).
+/// Direct synchronous per-page JavaScript runtime supporting `kestrel-js` (default)
+/// and optional `boa_engine 0.20` (`feature = "boa-legacy"`, lockstep fallback).
 ///
 /// For `Send + Sync` storage inside [`crate::EnginePage`], see [`JsPageHandle`].
 pub struct JsRuntime {
@@ -190,6 +215,7 @@ pub struct JsRuntime {
 
 impl Drop for JsRuntime {
     fn drop(&mut self) {
+        #[cfg(feature = "boa-legacy")]
         if let JsRuntimeBackend::Boa { context_id, .. } = self.backend {
             ACTIVE_BRIDGES.with(|map| {
                 map.borrow_mut().remove(&context_id);
@@ -207,10 +233,21 @@ impl JsRuntime {
                     url, viewport, config,
                 ))),
             },
+            #[cfg(feature = "boa-legacy")]
             JsEngineKind::Boa => Self::new_boa(url, viewport, config),
+            #[cfg(not(feature = "boa-legacy"))]
+            JsEngineKind::Boa => {
+                tracing::warn!("boa-legacy feature disabled in this build; using kestrel-js");
+                Self {
+                    backend: JsRuntimeBackend::Kestrel(Box::new(KestrelJsRuntime::new(
+                        url, viewport, config,
+                    ))),
+                }
+            }
         }
     }
 
+    #[cfg(feature = "boa-legacy")]
     fn new_boa(url: &str, viewport: Viewport, config: JsConfig) -> Self {
         let mut context = Context::default();
         {
@@ -239,7 +276,7 @@ impl JsRuntime {
         let listeners: ListenerMap = GcRefCell::new(HashMap::new());
         context.insert_data(listeners);
 
-        install_web_globals(&mut context, url, viewport, &config.user_agent);
+        boa_impl::install_web_globals(&mut context, url, viewport, &config.user_agent);
 
         Self {
             backend: JsRuntimeBackend::Boa {
@@ -254,6 +291,7 @@ impl JsRuntime {
     pub fn set_viewport(&mut self, viewport: Viewport) {
         match &mut self.backend {
             JsRuntimeBackend::Kestrel(rt) => rt.set_viewport(viewport),
+            #[cfg(feature = "boa-legacy")]
             JsRuntimeBackend::Boa {
                 context, bridge, ..
             } => {
@@ -284,6 +322,7 @@ impl JsRuntime {
     pub fn eval_scripts(&mut self, dom: &mut ArenaDom, scripts: &[&str]) -> JsExecReport {
         match &mut self.backend {
             JsRuntimeBackend::Kestrel(rt) => rt.eval_scripts(dom, scripts),
+            #[cfg(feature = "boa-legacy")]
             JsRuntimeBackend::Boa {
                 context, bridge, ..
             } => {
@@ -305,7 +344,7 @@ impl JsRuntime {
                     }
                     match context.eval(Source::from_bytes(*code)) {
                         Ok(val) => {
-                            last_value = js_value_to_string(&val, context);
+                            last_value = boa_impl::js_value_to_string(&val, context);
                         }
                         Err(err) => {
                             errors.push(err.to_string());
@@ -314,8 +353,8 @@ impl JsRuntime {
                 }
 
                 // Fire any registered `DOMContentLoaded` listeners on `document` or `window`.
-                let _ = dispatch_lifecycle_event(context, "DOMContentLoaded");
-                let _ = dispatch_lifecycle_event(context, "load");
+                let _ = boa_impl::dispatch_lifecycle_event(context, "DOMContentLoaded");
+                let _ = boa_impl::dispatch_lifecycle_event(context, "load");
 
                 let mut b = bridge.borrow_mut();
                 if let Some(updated_dom) = b.dom.take() {
@@ -350,6 +389,7 @@ impl JsRuntime {
     pub fn dispatch_click(&mut self, dom: &mut ArenaDom, target: NodeId) -> JsExecReport {
         match &mut self.backend {
             JsRuntimeBackend::Kestrel(rt) => rt.dispatch_click(dom, target),
+            #[cfg(feature = "boa-legacy")]
             JsRuntimeBackend::Boa {
                 context, bridge, ..
             } => {
@@ -364,7 +404,7 @@ impl JsRuntime {
                     b.propagation_stopped = false;
                 }
 
-                let (handled, errors) = dispatch_click_inner(context, target);
+                let (handled, errors) = boa_impl::dispatch_click_inner(context, target);
 
                 let mut b = bridge.borrow_mut();
                 if let Some(updated_dom) = b.dom.take() {
@@ -385,7 +425,11 @@ impl JsRuntime {
     }
 }
 
-fn dispatch_lifecycle_event(context: &mut Context, event_name: &str) -> Vec<String> {
+#[cfg(feature = "boa-legacy")]
+mod boa_impl {
+    use super::*;
+
+pub(super) fn dispatch_lifecycle_event(context: &mut Context, event_name: &str) -> Vec<String> {
     let mut errors = Vec::new();
     let listeners = get_listeners(context, 0, event_name)
         .into_iter()
@@ -404,7 +448,7 @@ fn dispatch_lifecycle_event(context: &mut Context, event_name: &str) -> Vec<Stri
     errors
 }
 
-fn dispatch_click_inner(context: &mut Context, target: NodeId) -> (bool, Vec<String>) {
+pub(super) fn dispatch_click_inner(context: &mut Context, target: NodeId) -> (bool, Vec<String>) {
     let mut chain = Vec::new();
     let _ = with_dom(context, |dom| {
         let mut cur = Some(target);
@@ -499,7 +543,7 @@ fn add_listener(context: &Context, key: u32, event_type: &str, callback: JsObjec
 // Web Global & DOM Bindings Installation
 // ============================================================================
 
-fn install_web_globals(context: &mut Context, url: &str, viewport: Viewport, user_agent: &str) {
+pub(super) fn install_web_globals(context: &mut Context, url: &str, viewport: Viewport, user_agent: &str) {
     // 1. Native helpers for the JS `el.style` Proxy wrapper.
     let style_get_fn = FunctionObjectBuilder::new(
         context.realm(),
@@ -1113,7 +1157,7 @@ fn extract_node_id(val: &JsValue) -> JsResult<NodeId> {
     Ok(NodeId(*id))
 }
 
-fn js_value_to_string(val: &JsValue, context: &mut Context) -> String {
+pub(super) fn js_value_to_string(val: &JsValue, context: &mut Context) -> String {
     if val.is_undefined() {
         return "undefined".to_owned();
     }
@@ -1750,7 +1794,7 @@ fn native_storage_clear(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResu
 // Send + Sync Per-Page JS Handle (Demand-Spawned Auto-Reaping JS Worker Thread)
 // ============================================================================
 
-enum JsWorkerCmd {
+pub(super) enum JsWorkerCmd {
     Create {
         id: u64,
         url: String,
@@ -1781,18 +1825,18 @@ enum JsWorkerCmd {
     Shutdown,
 }
 
-struct JsWorker {
-    generation: u64,
-    tx: mpsc::Sender<JsWorkerCmd>,
-    join: Option<std::thread::JoinHandle<()>>,
-    active_pages: usize,
+pub(super) struct JsWorker {
+    pub(super) generation: u64,
+    pub(super) tx: mpsc::Sender<JsWorkerCmd>,
+    pub(super) join: Option<std::thread::JoinHandle<()>>,
+    pub(super) active_pages: usize,
 }
 
-static JS_WORKER: Mutex<Option<JsWorker>> = Mutex::new(None);
-static NEXT_JS_PAGE_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static JS_WORKER: Mutex<Option<JsWorker>> = Mutex::new(None);
+pub(super) static NEXT_JS_PAGE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_JS_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
 
-fn spawn_js_worker() -> JsWorker {
+pub(super) fn spawn_js_worker() -> JsWorker {
     let generation = NEXT_JS_WORKER_GEN.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel::<JsWorkerCmd>();
     let join = std::thread::Builder::new()
@@ -1869,6 +1913,8 @@ fn spawn_js_worker() -> JsWorker {
     }
 }
 
+} // end mod boa_impl
+
 static ACTIVE_KESTREL_CONTEXTS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug)]
@@ -1876,10 +1922,11 @@ enum JsPageBackend {
     /// Naturally `Send` `kestrel-js` runtime held directly inline — ZERO OS worker thread!
     Kestrel(Mutex<Option<Box<KestrelJsRuntime>>>),
     /// Legacy `boa_engine` worker-thread backend.
+    #[cfg(feature = "boa-legacy")]
     Boa {
         id: u64,
         worker_gen: u64,
-        tx: Mutex<Option<mpsc::Sender<JsWorkerCmd>>>,
+        tx: Mutex<Option<mpsc::Sender<boa_impl::JsWorkerCmd>>>,
     },
 }
 
@@ -1899,17 +1946,31 @@ impl JsPageHandle {
 
     /// Returns the number of currently live JS page contexts across the process.
     pub fn active_context_count() -> usize {
+        #[cfg(feature = "boa-legacy")]
         let boa = {
-            let guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = boa_impl::JS_WORKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map_or(0, |w| w.active_pages)
         };
+        #[cfg(not(feature = "boa-legacy"))]
+        let boa = 0usize;
         boa + ACTIVE_KESTREL_CONTEXTS.load(Ordering::Relaxed)
     }
 
     /// Returns `true` if the legacy Boa background `"kestrel-js-worker"` thread is currently running.
     pub fn is_worker_running() -> bool {
-        let guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-        guard.is_some()
+        #[cfg(feature = "boa-legacy")]
+        {
+            let guard = boa_impl::JS_WORKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.is_some()
+        }
+        #[cfg(not(feature = "boa-legacy"))]
+        {
+            false
+        }
     }
 
     pub fn create(url: &str, viewport: Viewport, config: JsConfig) -> Self {
@@ -1921,16 +1982,19 @@ impl JsPageHandle {
                     backend: JsPageBackend::Kestrel(Mutex::new(Some(Box::new(rt)))),
                 }
             }
+            #[cfg(feature = "boa-legacy")]
             JsEngineKind::Boa => {
-                let id = NEXT_JS_PAGE_ID.fetch_add(1, Ordering::Relaxed);
+                let id = boa_impl::NEXT_JS_PAGE_ID.fetch_add(1, Ordering::Relaxed);
                 let (worker_gen, tx) = {
-                    let mut guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-                    let worker = guard.get_or_insert_with(spawn_js_worker);
+                    let mut guard = boa_impl::JS_WORKER
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let worker = guard.get_or_insert_with(boa_impl::spawn_js_worker);
                     worker.active_pages += 1;
                     (worker.generation, worker.tx.clone())
                 };
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                let _ = tx.send(JsWorkerCmd::Create {
+                let _ = tx.send(boa_impl::JsWorkerCmd::Create {
                     id,
                     url: url.to_owned(),
                     viewport,
@@ -1946,6 +2010,15 @@ impl JsPageHandle {
                     },
                 }
             }
+            #[cfg(not(feature = "boa-legacy"))]
+            JsEngineKind::Boa => {
+                tracing::warn!("boa-legacy feature disabled in this build; using kestrel-js");
+                let rt = KestrelJsRuntime::new(url, viewport, config);
+                ACTIVE_KESTREL_CONTEXTS.fetch_add(1, Ordering::Relaxed);
+                Self {
+                    backend: JsPageBackend::Kestrel(Mutex::new(Some(Box::new(rt)))),
+                }
+            }
         }
     }
 
@@ -1956,6 +2029,7 @@ impl JsPageHandle {
                 let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
                 guard.as_deref().map_or(0, KestrelJsRuntime::estimated_memory_bytes)
             }
+            #[cfg(feature = "boa-legacy")]
             JsPageBackend::Boa { tx, .. } => {
                 if tx.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                     Self::ESTIMATED_CONTEXT_BYTES
@@ -1974,10 +2048,11 @@ impl JsPageHandle {
                     rt.set_viewport(viewport);
                 }
             }
+            #[cfg(feature = "boa-legacy")]
             JsPageBackend::Boa { id, tx, .. } => {
                 let sender = tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(tx) = sender {
-                    let _ = tx.send(JsWorkerCmd::SetViewport { id: *id, viewport });
+                    let _ = tx.send(boa_impl::JsWorkerCmd::SetViewport { id: *id, viewport });
                 }
             }
         }
@@ -1994,13 +2069,14 @@ impl JsPageHandle {
                     JsExecReport::default()
                 }
             }
+            #[cfg(feature = "boa-legacy")]
             JsPageBackend::Boa { id, tx, .. } => {
                 let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
                     return JsExecReport::default();
                 };
                 let moved = std::mem::take(dom);
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                let _ = tx.send(JsWorkerCmd::EvalScripts {
+                let _ = tx.send(boa_impl::JsWorkerCmd::EvalScripts {
                     id: *id,
                     dom: moved,
                     scripts,
@@ -2026,13 +2102,14 @@ impl JsPageHandle {
                     JsExecReport::default()
                 }
             }
+            #[cfg(feature = "boa-legacy")]
             JsPageBackend::Boa { id, tx, .. } => {
                 let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
                     return JsExecReport::default();
                 };
                 let moved = std::mem::take(dom);
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                let _ = tx.send(JsWorkerCmd::DispatchClick {
+                let _ = tx.send(boa_impl::JsWorkerCmd::DispatchClick {
                     id: *id,
                     dom: moved,
                     target,
@@ -2057,6 +2134,7 @@ impl JsPageHandle {
                     ACTIVE_KESTREL_CONTEXTS.fetch_sub(1, Ordering::Relaxed);
                 }
             }
+            #[cfg(feature = "boa-legacy")]
             JsPageBackend::Boa { id, worker_gen, tx } => {
                 let Some(tx) = tx.get_mut().unwrap_or_else(|e| e.into_inner()).take() else {
                     return;
@@ -2064,7 +2142,7 @@ impl JsPageHandle {
 
                 let (ack_tx, ack_rx) = mpsc::sync_channel(1);
                 if tx
-                    .send(JsWorkerCmd::Destroy {
+                    .send(boa_impl::JsWorkerCmd::Destroy {
                         id: *id,
                         reply: ack_tx,
                     })
@@ -2075,7 +2153,9 @@ impl JsPageHandle {
                 drop(tx);
 
                 let worker_to_stop = {
-                    let mut guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = boa_impl::JS_WORKER
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if let Some(worker) = guard.as_mut() {
                         if worker.generation == *worker_gen {
                             worker.active_pages = worker.active_pages.saturating_sub(1);
@@ -2093,7 +2173,7 @@ impl JsPageHandle {
                 };
 
                 if let Some(mut worker) = worker_to_stop {
-                    let _ = worker.tx.send(JsWorkerCmd::Shutdown);
+                    let _ = worker.tx.send(boa_impl::JsWorkerCmd::Shutdown);
                     drop(worker.tx);
                     if let Some(join) = worker.join.take() {
                         if join.thread().id() != std::thread::current().id() {
