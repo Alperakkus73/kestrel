@@ -1699,10 +1699,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "boa_engine",
  "clap",
  "image",
  "kestrel-crawler",
  "kestrel-engine",
+ "kestrel-js",
  "kestrel-net",
  "kestrel-render",
  "kestrel-search-core",
@@ -1756,12 +1758,21 @@ dependencies = [
  "boa_engine",
  "cssparser",
  "html5ever",
+ "kestrel-js",
  "kestrel-types",
  "markup5ever",
  "taffy",
  "tendril",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "kestrel-js"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -16,6 +16,12 @@ updated: 2026-12-26
 - Tembel tek WebView + `<500 ns` yerel Rust `AdBlockEngine` (`48/48` YouTube/Reddit sıfır kırılma) + `CosmeticFilterEngine` + `strip_tracking_params` + Tab Hibernation + `onTrimMemory` + sıfır-kopya `DirectByteBuffer` Lite modu eklendi.
 - QA'da yakalanan 3 Android yaşam döngüsü hatası kapatıldı; `130/130` test, `0` uyarı, `23/23` JNI sembollü `app-debug.apk` derlenip `Alperakkus73/kestrel`'e push'landı.
 
-## 2026-12-26 — Faz 3: Obsidian Brain Kurulumu
-- `/home/antigravity/kestrel/vault/` Obsidian kasası (`.obsidian/` renkli graf ayarları, `Kestrel-System-Map.canvas`, MOC, AI bootstrap protokolü, 8 crate kartı, 3 Android/JNI sözleşmesi, 5 ADR, `05-JS-Engine/` tam yol haritası, şablonlar) + `AGENTS.md` + `scripts/verify_vault.py` kuruldu.
-- **Sıradaki Oturum Hedefi:** [[MOC-Kestrel-JS]] Faz 1 — `crates/kestrel-js/` çekirdek tasarımına ve kodlamasına başla (`value.rs` NaN-boxing, `gc.rs`, `lexer.rs`, `ast.rs`, `parser.rs`, `compiler.rs`, `vm.rs`).
+## 2026-12-26 — Faz 3: Obsidian Brain Kurulumu (`79300de`)
+- `/home/antigravity/kestrel/vault/` Obsidian kasası (`.obsidian/` renkli graf ayarları, `Kestrel-System-Map.canvas`, MOC, AI bootstrap protokolü, 8 crate kartı, 3 Android/JNI sözleşmesi, 5 ADR, `05-JS-Engine/` tam yol haritası, şablonlar) + `AGENTS.md` + `scripts/verify_vault.py` kuruldu ve Google Drive'a yüklendi.
+
+## 2026-12-26 — Faz 4 (v2.1): Kendi Saf-Rust JS Motorumuz `kestrel-js` v0.1 & Varsayılan Entegrasyon
+- Sıfırdan `crates/kestrel-js/` (**15.674 satır**, %100 güvenli, **0 `unsafe`**, **0 C/C++**, doğal-`Send`) inşa edildi: 8-byte NaN-boxed `JsValue`, `ShapeTable` Hidden Classes, Own + 1-Hop Prototip Monomorfik IC (`proto_epoch` geçersizleştirmeli + `Array.length` satır içi hızlı yol), yinelemeli Tri-Color Mark-Sweep Arena GC, ES2024 Lexer/Parser/Compiler, düz-yığın yinelemeli Bytecode VM, `Proxy`/`Reflect`, `Promise`/`async`/`await`, saf-Rust `RegExp`, `JSON`, `Map`/`Set`/`Date`/`Error`.
+- [[kestrel-engine]] içine `kestrel_js_bridge.rs` (paylaşımlı `element_proto` & `classlist_proto`, **0 arka plan OS iş parçacığı**) entegre edilerek `JsEngineKind::KestrelJs` varsayılan yapıldı; `lockstep_differential_kestrel_js_vs_boa_full_dom_parity` testi 12-yönlü tam eşleşme doğruladı.
+- `--release` **Benchmark E (`kestrel-js` vs `boa_engine`)**: boşta **`59.7 KiB`**, soğuk açılış **`116.4 µs`** (**4.09× hızlı**), 5K nesne yalnızca **`3` Shape** & **`%99.975` IC isabet**, sıcak döngü **`7.65 ms`** vs Boa `15.67 ms` (**2.05× hızlı**), aktif JS DOM sayfa RAM **`93.8 KiB`** vs Boa `1.031 KiB` (**11.0× hafif**), `hibernate_js()` **`0.020 ms`**.
+- **Doğrulama:** `153/153` test PASS, strict `clippy` (`0` uyarı), `aarch64-linux-android` derleme OK, `demo-e2e` `10/10` PASS (`743.03 ms`), `verify_vault.py` (`0` kırık, `0` yetim).
+- **Sıradaki Oturum Hedefi:** Resmi Test262 koşucusu, ES Modules/`WeakMap`/TypedArrays/Intl, Web API genişlemesi (`fetch`/`URL`/`MutationObserver`), ARM64 Baseline JIT ve `boa_engine` kaldırılarak Android APK küçültme.

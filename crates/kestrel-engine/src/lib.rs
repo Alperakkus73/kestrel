@@ -9,6 +9,7 @@
 pub mod css;
 pub mod dom;
 pub mod js;
+pub mod kestrel_js_bridge;
 pub mod layout;
 pub mod paint;
 pub mod templates;
@@ -25,7 +26,9 @@ pub use dom::{
     resolve_url, ArenaDom, DomAttr, DomNode, ElementData, ExtractedImage, ExtractedScript,
     ExtractedStylesheets, Html5TreeSink, NodeId, NodeKind,
 };
-pub use js::{ConsoleLevel, ConsoleMessage, JsConfig, JsExecReport, JsPageHandle, JsRuntime};
+pub use js::{
+    ConsoleLevel, ConsoleMessage, JsConfig, JsEngineKind, JsExecReport, JsPageHandle, JsRuntime,
+};
 pub use kestrel_types::{
     Color, DisplayCommand, DisplayList, KestrelError, KestrelResult, PageMetrics, Rect,
     SearchHit, SearchResponse, Viewport,
@@ -419,11 +422,10 @@ impl EnginePage {
                 .iter()
                 .map(|(k, v)| k.capacity() + v.capacity())
                 .sum::<usize>();
-        let js_bytes = if self.js_handle.is_some() {
-            JsPageHandle::ESTIMATED_CONTEXT_BYTES
-        } else {
-            0
-        };
+        let js_bytes = self
+            .js_handle
+            .as_ref()
+            .map_or(0, JsPageHandle::estimated_memory_bytes);
 
         dom_bytes + style_bytes + layout_bytes + dl_bytes + hitbox_bytes + meta_bytes + js_bytes
     }

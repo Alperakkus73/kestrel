@@ -16,11 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 kestrel-types.workspace = true
+kestrel-js.workspace = true
 kestrel-net.workspace = true
 kestrel-engine.workspace = true
 kestrel-render.workspace = true
 kestrel-search-core.workspace = true
 kestrel-crawler.workspace = true
+boa_engine.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true

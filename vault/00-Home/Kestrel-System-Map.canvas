@@ -38,7 +38,7 @@
       "width": 1140,
       "height": 230,
       "color": "6",
-      "label": "NEXT PHASE: Custom Rust JS Engine (kestrel-js)"
+      "label": "ACTIVE DEFAULT: Custom Pure-Rust JS Engine (kestrel-js v0.1)"
     },
     {
       "id": "node-home",
@@ -161,12 +161,22 @@
       "color": "4"
     },
     {
+      "id": "node-kestrel-js",
+      "type": "file",
+      "file": "02-Crates/kestrel-js.md",
+      "x": -190,
+      "y": 250,
+      "width": 265,
+      "height": 150,
+      "color": "6"
+    },
+    {
       "id": "node-js-moc",
       "type": "file",
       "file": "05-JS-Engine/MOC-Kestrel-JS.md",
-      "x": -190,
+      "x": 90,
       "y": 250,
-      "width": 350,
+      "width": 265,
       "height": 150,
       "color": "6"
     },
@@ -174,9 +184,9 @@
       "id": "node-js-spec",
       "type": "file",
       "file": "05-JS-Engine/JS-Engine-Architecture-Spec.md",
-      "x": 180,
+      "x": 370,
       "y": 250,
-      "width": 350,
+      "width": 265,
       "height": 150,
       "color": "6"
     },
@@ -184,9 +194,9 @@
       "id": "node-js-milestones",
       "type": "file",
       "file": "05-JS-Engine/JS-Test262-Milestones.md",
-      "x": 550,
+      "x": 650,
       "y": 250,
-      "width": 340,
+      "width": 250,
       "height": 150,
       "color": "6"
     }
@@ -252,9 +262,16 @@
       "id": "edge-engine-js",
       "fromNode": "node-kestrel-engine",
       "fromSide": "bottom",
-      "toNode": "node-js-moc",
+      "toNode": "node-kestrel-js",
       "toSide": "top",
-      "label": "Replace Boa -> kestrel-js"
+      "label": "Default JsEngineKind::KestrelJs (0 threads)"
+    },
+    {
+      "id": "edge-js-crate-moc",
+      "fromNode": "node-kestrel-js",
+      "fromSide": "right",
+      "toNode": "node-js-moc",
+      "toSide": "left"
     },
     {
       "id": "edge-js-spec",

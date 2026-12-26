@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
@@ -30,6 +30,7 @@ use url::Url;
 
 use crate::css::parse_inline_declarations;
 use crate::dom::{ArenaDom, NodeId};
+use crate::kestrel_js_bridge::KestrelJsRuntime;
 
 /// Default mobile-first User-Agent string exposed via `navigator.userAgent`.
 pub const DEFAULT_USER_AGENT: &str =
@@ -38,10 +39,23 @@ pub const DEFAULT_USER_AGENT: &str =
 /// Sentinel key representing `window` in the event-listener registry.
 const WINDOW_EVENT_KEY: u32 = u32::MAX;
 
+/// Selects which pure-Rust ECMAScript engine powers `JsRuntime` and `JsPageHandle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsEngineKind {
+    /// Kestrel's own ultra-lightweight, naturally-`Send`, NaN-boxed + Hidden-Class + Inline-Cache
+    /// bytecode VM (`crates/kestrel-js`, ~60-90 KiB/page, zero extra OS worker thread).
+    #[default]
+    KestrelJs,
+    /// Legacy `boa_engine 0.20` backend (kept for lockstep differential verification & fallback).
+    Boa,
+}
+
 /// Runtime sandbox limits and environment configuration for JavaScript execution.
 #[derive(Debug, Clone)]
 pub struct JsConfig {
-    /// Maximum iterations permitted in any loop before Boa aborts execution.
+    /// Selected JavaScript engine backend (defaults to [`JsEngineKind::KestrelJs`]).
+    pub engine: JsEngineKind,
+    /// Maximum iterations permitted in any loop before the VM aborts execution.
     pub loop_iteration_limit: u64,
     /// Maximum call-frame recursion depth.
     pub recursion_limit: usize,
@@ -54,6 +68,7 @@ pub struct JsConfig {
 impl Default for JsConfig {
     fn default() -> Self {
         Self {
+            engine: JsEngineKind::KestrelJs,
             loop_iteration_limit: 50_000,
             recursion_limit: 128,
             stack_size_limit: 4096,
@@ -156,27 +171,47 @@ fn with_dom_mut<R>(
     })
 }
 
-/// Direct synchronous per-page JavaScript runtime built on `boa_engine 0.20`.
+enum JsRuntimeBackend {
+    Kestrel(Box<KestrelJsRuntime>),
+    Boa {
+        context_id: u64,
+        context: Box<Context>,
+        bridge: Rc<RefCell<DomBridge>>,
+    },
+}
+
+/// Direct synchronous per-page JavaScript runtime supporting both `kestrel-js` (default)
+/// and `boa_engine 0.20` (lockstep fallback).
 ///
-/// Note: `boa_engine::Context` is `!Send` (thread-local GC). For `Send + Sync` storage inside
-/// [`crate::EnginePage`], see [`JsPageHandle`].
+/// For `Send + Sync` storage inside [`crate::EnginePage`], see [`JsPageHandle`].
 pub struct JsRuntime {
-    context_id: u64,
-    context: Context,
-    bridge: Rc<RefCell<DomBridge>>,
+    backend: JsRuntimeBackend,
 }
 
 impl Drop for JsRuntime {
     fn drop(&mut self) {
-        ACTIVE_BRIDGES.with(|map| {
-            map.borrow_mut().remove(&self.context_id);
-        });
+        if let JsRuntimeBackend::Boa { context_id, .. } = self.backend {
+            ACTIVE_BRIDGES.with(|map| {
+                map.borrow_mut().remove(&context_id);
+            });
+        }
     }
 }
 
 impl JsRuntime {
     /// Creates a new sandboxed JS runtime configured with `config`, `viewport`, and `url`.
     pub fn new(url: &str, viewport: Viewport, config: JsConfig) -> Self {
+        match config.engine {
+            JsEngineKind::KestrelJs => Self {
+                backend: JsRuntimeBackend::Kestrel(Box::new(KestrelJsRuntime::new(
+                    url, viewport, config,
+                ))),
+            },
+            JsEngineKind::Boa => Self::new_boa(url, viewport, config),
+        }
+    }
+
+    fn new_boa(url: &str, viewport: Viewport, config: JsConfig) -> Self {
         let mut context = Context::default();
         {
             let limits = context.runtime_limits_mut();
@@ -207,80 +242,96 @@ impl JsRuntime {
         install_web_globals(&mut context, url, viewport, &config.user_agent);
 
         Self {
-            context_id,
-            context,
-            bridge,
+            backend: JsRuntimeBackend::Boa {
+                context_id,
+                context: Box::new(context),
+                bridge,
+            },
         }
     }
 
     /// Updates exposed `window.innerWidth` / `window.innerHeight` / `devicePixelRatio`.
     pub fn set_viewport(&mut self, viewport: Viewport) {
-        self.bridge.borrow_mut().viewport = viewport;
-        let _ = self.context.global_object().set(
-            js_string!("innerWidth"),
-            JsValue::from(viewport.width),
-            false,
-            &mut self.context,
-        );
-        let _ = self.context.global_object().set(
-            js_string!("innerHeight"),
-            JsValue::from(viewport.height),
-            false,
-            &mut self.context,
-        );
-        let _ = self.context.global_object().set(
-            js_string!("devicePixelRatio"),
-            JsValue::from(viewport.dpr as f64),
-            false,
-            &mut self.context,
-        );
+        match &mut self.backend {
+            JsRuntimeBackend::Kestrel(rt) => rt.set_viewport(viewport),
+            JsRuntimeBackend::Boa {
+                context, bridge, ..
+            } => {
+                bridge.borrow_mut().viewport = viewport;
+                let _ = context.global_object().set(
+                    js_string!("innerWidth"),
+                    JsValue::from(viewport.width),
+                    false,
+                    context,
+                );
+                let _ = context.global_object().set(
+                    js_string!("innerHeight"),
+                    JsValue::from(viewport.height),
+                    false,
+                    context,
+                );
+                let _ = context.global_object().set(
+                    js_string!("devicePixelRatio"),
+                    JsValue::from(viewport.dpr as f64),
+                    false,
+                    context,
+                );
+            }
+        }
     }
 
     /// Executes a sequence of JS scripts against `dom`, mutating `dom` in place.
     pub fn eval_scripts(&mut self, dom: &mut ArenaDom, scripts: &[&str]) -> JsExecReport {
-        let start = Instant::now();
-        let taken = std::mem::take(dom);
-        {
-            let mut b = self.bridge.borrow_mut();
-            b.dom = Some(taken);
-            b.dom_mutated = false;
-            b.console_logs.clear();
-        }
-
-        let mut errors = Vec::new();
-        let mut last_value = String::new();
-
-        for code in scripts {
-            if code.trim().is_empty() {
-                continue;
-            }
-            match self.context.eval(Source::from_bytes(*code)) {
-                Ok(val) => {
-                    last_value = js_value_to_string(&val, &mut self.context);
+        match &mut self.backend {
+            JsRuntimeBackend::Kestrel(rt) => rt.eval_scripts(dom, scripts),
+            JsRuntimeBackend::Boa {
+                context, bridge, ..
+            } => {
+                let start = Instant::now();
+                let taken = std::mem::take(dom);
+                {
+                    let mut b = bridge.borrow_mut();
+                    b.dom = Some(taken);
+                    b.dom_mutated = false;
+                    b.console_logs.clear();
                 }
-                Err(err) => {
-                    errors.push(err.to_string());
+
+                let mut errors = Vec::new();
+                let mut last_value = String::new();
+
+                for code in scripts {
+                    if code.trim().is_empty() {
+                        continue;
+                    }
+                    match context.eval(Source::from_bytes(*code)) {
+                        Ok(val) => {
+                            last_value = js_value_to_string(&val, context);
+                        }
+                        Err(err) => {
+                            errors.push(err.to_string());
+                        }
+                    }
+                }
+
+                // Fire any registered `DOMContentLoaded` listeners on `document` or `window`.
+                let _ = dispatch_lifecycle_event(context, "DOMContentLoaded");
+                let _ = dispatch_lifecycle_event(context, "load");
+
+                let mut b = bridge.borrow_mut();
+                if let Some(updated_dom) = b.dom.take() {
+                    *dom = updated_dom;
+                }
+                JsExecReport {
+                    console_logs: std::mem::take(&mut b.console_logs),
+                    errors,
+                    dom_mutated: b.dom_mutated,
+                    handled: false,
+                    default_prevented: false,
+                    last_value,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    local_storage: b.local_storage.clone(),
                 }
             }
-        }
-
-        // Fire any registered `DOMContentLoaded` listeners on `document` or `window`.
-        let _ = dispatch_lifecycle_event(&mut self.context, "DOMContentLoaded");
-        let _ = dispatch_lifecycle_event(&mut self.context, "load");
-
-        let mut b = self.bridge.borrow_mut();
-        if let Some(updated_dom) = b.dom.take() {
-            *dom = updated_dom;
-        }
-        JsExecReport {
-            console_logs: std::mem::take(&mut b.console_logs),
-            errors,
-            dom_mutated: b.dom_mutated,
-            handled: false,
-            default_prevented: false,
-            last_value,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            local_storage: b.local_storage.clone(),
         }
     }
 
@@ -297,32 +348,39 @@ impl JsRuntime {
     /// Dispatches a `"click"` event on `target` (bubbling up ancestors, running both
     /// `addEventListener("click", ...)` and inline `onclick="..."` handlers).
     pub fn dispatch_click(&mut self, dom: &mut ArenaDom, target: NodeId) -> JsExecReport {
-        let start = Instant::now();
-        let taken = std::mem::take(dom);
-        {
-            let mut b = self.bridge.borrow_mut();
-            b.dom = Some(taken);
-            b.dom_mutated = false;
-            b.console_logs.clear();
-            b.default_prevented = false;
-            b.propagation_stopped = false;
-        }
+        match &mut self.backend {
+            JsRuntimeBackend::Kestrel(rt) => rt.dispatch_click(dom, target),
+            JsRuntimeBackend::Boa {
+                context, bridge, ..
+            } => {
+                let start = Instant::now();
+                let taken = std::mem::take(dom);
+                {
+                    let mut b = bridge.borrow_mut();
+                    b.dom = Some(taken);
+                    b.dom_mutated = false;
+                    b.console_logs.clear();
+                    b.default_prevented = false;
+                    b.propagation_stopped = false;
+                }
 
-        let (handled, errors) = dispatch_click_inner(&mut self.context, target);
+                let (handled, errors) = dispatch_click_inner(context, target);
 
-        let mut b = self.bridge.borrow_mut();
-        if let Some(updated_dom) = b.dom.take() {
-            *dom = updated_dom;
-        }
-        JsExecReport {
-            console_logs: std::mem::take(&mut b.console_logs),
-            errors,
-            dom_mutated: b.dom_mutated,
-            handled,
-            default_prevented: b.default_prevented,
-            last_value: String::new(),
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            local_storage: b.local_storage.clone(),
+                let mut b = bridge.borrow_mut();
+                if let Some(updated_dom) = b.dom.take() {
+                    *dom = updated_dom;
+                }
+                JsExecReport {
+                    console_logs: std::mem::take(&mut b.console_logs),
+                    errors,
+                    dom_mutated: b.dom_mutated,
+                    handled,
+                    default_prevented: b.default_prevented,
+                    last_value: String::new(),
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    local_storage: b.local_storage.clone(),
+                }
+            }
         }
     }
 }
@@ -1811,159 +1869,237 @@ fn spawn_js_worker() -> JsWorker {
     }
 }
 
-/// Thread-safe (`Send + Sync`) handle to a live per-page Boa JS context.
+static ACTIVE_KESTREL_CONTEXTS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
+enum JsPageBackend {
+    /// Naturally `Send` `kestrel-js` runtime held directly inline — ZERO OS worker thread!
+    Kestrel(Mutex<Option<Box<KestrelJsRuntime>>>),
+    /// Legacy `boa_engine` worker-thread backend.
+    Boa {
+        id: u64,
+        worker_gen: u64,
+        tx: Mutex<Option<mpsc::Sender<JsWorkerCmd>>>,
+    },
+}
+
+/// Thread-safe (`Send + Sync`) handle to a live per-page JS context.
 ///
+/// Under the default [`JsEngineKind::KestrelJs`] engine, the VM lives directly inside a `Mutex`
+/// with **zero background OS worker threads** and ~60-90 KiB RAM footprint.
 /// Pages with no scripts never allocate a `JsPageHandle` (zero JS RAM overhead).
-/// Dropping or shutting down a `JsPageHandle` synchronously destroys its Boa context,
-/// runs Boa GC collection, and terminates the worker thread when no live JS tabs remain
-/// so thread stacks and thread-local Boa GC heaps return cleanly to the OS.
 #[derive(Debug)]
 pub struct JsPageHandle {
-    id: u64,
-    worker_gen: u64,
-    tx: Mutex<Option<mpsc::Sender<JsWorkerCmd>>>,
+    backend: JsPageBackend,
 }
 
 impl JsPageHandle {
     /// Conservative estimated RAM footprint of one live Boa JS realm/context (~1 MiB).
     pub const ESTIMATED_CONTEXT_BYTES: usize = 1024 * 1024;
 
-    /// Returns the number of currently live Boa JS page contexts across the process.
+    /// Returns the number of currently live JS page contexts across the process.
     pub fn active_context_count() -> usize {
-        let guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map_or(0, |w| w.active_pages)
+        let boa = {
+            let guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map_or(0, |w| w.active_pages)
+        };
+        boa + ACTIVE_KESTREL_CONTEXTS.load(Ordering::Relaxed)
     }
 
-    /// Returns `true` if the background `"kestrel-js-worker"` thread is currently running.
+    /// Returns `true` if the legacy Boa background `"kestrel-js-worker"` thread is currently running.
     pub fn is_worker_running() -> bool {
         let guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
         guard.is_some()
     }
 
     pub fn create(url: &str, viewport: Viewport, config: JsConfig) -> Self {
-        let id = NEXT_JS_PAGE_ID.fetch_add(1, Ordering::Relaxed);
-        let (worker_gen, tx) = {
-            let mut guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-            let worker = guard.get_or_insert_with(spawn_js_worker);
-            worker.active_pages += 1;
-            (worker.generation, worker.tx.clone())
-        };
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let _ = tx.send(JsWorkerCmd::Create {
-            id,
-            url: url.to_owned(),
-            viewport,
-            config,
-            reply: reply_tx,
-        });
-        let _ = reply_rx.recv();
-        Self {
-            id,
-            worker_gen,
-            tx: Mutex::new(Some(tx)),
+        match config.engine {
+            JsEngineKind::KestrelJs => {
+                let rt = KestrelJsRuntime::new(url, viewport, config);
+                ACTIVE_KESTREL_CONTEXTS.fetch_add(1, Ordering::Relaxed);
+                Self {
+                    backend: JsPageBackend::Kestrel(Mutex::new(Some(Box::new(rt)))),
+                }
+            }
+            JsEngineKind::Boa => {
+                let id = NEXT_JS_PAGE_ID.fetch_add(1, Ordering::Relaxed);
+                let (worker_gen, tx) = {
+                    let mut guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+                    let worker = guard.get_or_insert_with(spawn_js_worker);
+                    worker.active_pages += 1;
+                    (worker.generation, worker.tx.clone())
+                };
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                let _ = tx.send(JsWorkerCmd::Create {
+                    id,
+                    url: url.to_owned(),
+                    viewport,
+                    config,
+                    reply: reply_tx,
+                });
+                let _ = reply_rx.recv();
+                Self {
+                    backend: JsPageBackend::Boa {
+                        id,
+                        worker_gen,
+                        tx: Mutex::new(Some(tx)),
+                    },
+                }
+            }
         }
     }
 
-    fn sender(&self) -> Option<mpsc::Sender<JsWorkerCmd>> {
-        self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// Accurate resident memory estimate for this page's live JS engine instance.
+    pub fn estimated_memory_bytes(&self) -> usize {
+        match &self.backend {
+            JsPageBackend::Kestrel(mu) => {
+                let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                guard.as_deref().map_or(0, KestrelJsRuntime::estimated_memory_bytes)
+            }
+            JsPageBackend::Boa { tx, .. } => {
+                if tx.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    Self::ESTIMATED_CONTEXT_BYTES
+                } else {
+                    0
+                }
+            }
+        }
     }
 
     pub fn set_viewport(&self, viewport: Viewport) {
-        let Some(tx) = self.sender() else {
-            return;
-        };
-        let _ = tx.send(JsWorkerCmd::SetViewport {
-            id: self.id,
-            viewport,
-        });
+        match &self.backend {
+            JsPageBackend::Kestrel(mu) => {
+                let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rt) = guard.as_deref_mut() {
+                    rt.set_viewport(viewport);
+                }
+            }
+            JsPageBackend::Boa { id, tx, .. } => {
+                let sender = tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(tx) = sender {
+                    let _ = tx.send(JsWorkerCmd::SetViewport { id: *id, viewport });
+                }
+            }
+        }
     }
 
     pub fn eval_scripts(&self, dom: &mut ArenaDom, scripts: Vec<String>) -> JsExecReport {
-        let Some(tx) = self.sender() else {
-            return JsExecReport::default();
-        };
-        let moved = std::mem::take(dom);
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let _ = tx.send(JsWorkerCmd::EvalScripts {
-            id: self.id,
-            dom: moved,
-            scripts,
-            reply: reply_tx,
-        });
-        if let Ok((updated_dom, report)) = reply_rx.recv() {
-            *dom = updated_dom;
-            report
-        } else {
-            JsExecReport::default()
+        match &self.backend {
+            JsPageBackend::Kestrel(mu) => {
+                let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rt) = guard.as_deref_mut() {
+                    let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
+                    rt.eval_scripts(dom, &refs)
+                } else {
+                    JsExecReport::default()
+                }
+            }
+            JsPageBackend::Boa { id, tx, .. } => {
+                let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                    return JsExecReport::default();
+                };
+                let moved = std::mem::take(dom);
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                let _ = tx.send(JsWorkerCmd::EvalScripts {
+                    id: *id,
+                    dom: moved,
+                    scripts,
+                    reply: reply_tx,
+                });
+                if let Ok((updated_dom, report)) = reply_rx.recv() {
+                    *dom = updated_dom;
+                    report
+                } else {
+                    JsExecReport::default()
+                }
+            }
         }
     }
 
     pub fn dispatch_click(&self, dom: &mut ArenaDom, target: NodeId) -> JsExecReport {
-        let Some(tx) = self.sender() else {
-            return JsExecReport::default();
-        };
-        let moved = std::mem::take(dom);
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let _ = tx.send(JsWorkerCmd::DispatchClick {
-            id: self.id,
-            dom: moved,
-            target,
-            reply: reply_tx,
-        });
-        if let Ok((updated_dom, report)) = reply_rx.recv() {
-            *dom = updated_dom;
-            report
-        } else {
-            JsExecReport::default()
+        match &self.backend {
+            JsPageBackend::Kestrel(mu) => {
+                let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rt) = guard.as_deref_mut() {
+                    rt.dispatch_click(dom, target)
+                } else {
+                    JsExecReport::default()
+                }
+            }
+            JsPageBackend::Boa { id, tx, .. } => {
+                let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                    return JsExecReport::default();
+                };
+                let moved = std::mem::take(dom);
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                let _ = tx.send(JsWorkerCmd::DispatchClick {
+                    id: *id,
+                    dom: moved,
+                    target,
+                    reply: reply_tx,
+                });
+                if let Ok((updated_dom, report)) = reply_rx.recv() {
+                    *dom = updated_dom;
+                    report
+                } else {
+                    JsExecReport::default()
+                }
+            }
         }
     }
 
-    /// Synchronously destroys this page's Boa JS context, forces GC collection, and
-    /// shuts down the worker thread if no other live JS pages remain.
+    /// Synchronously destroys this page's JS context and returns its memory immediately.
     pub fn shutdown(&mut self) {
-        let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
-        };
+        match &mut self.backend {
+            JsPageBackend::Kestrel(mu) => {
+                let guard = mu.get_mut().unwrap_or_else(|e| e.into_inner());
+                if guard.take().is_some() {
+                    ACTIVE_KESTREL_CONTEXTS.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            JsPageBackend::Boa { id, worker_gen, tx } => {
+                let Some(tx) = tx.get_mut().unwrap_or_else(|e| e.into_inner()).take() else {
+                    return;
+                };
 
-        // 1. Synchronously drop this page's Boa `Context` while `active_pages >= 1`
-        // guarantees the worker thread is still alive to process our `Destroy`.
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if tx
-            .send(JsWorkerCmd::Destroy {
-                id: self.id,
-                reply: ack_tx,
-            })
-            .is_ok()
-        {
-            let _ = ack_rx.recv();
-        }
-        drop(tx);
+                let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                if tx
+                    .send(JsWorkerCmd::Destroy {
+                        id: *id,
+                        reply: ack_tx,
+                    })
+                    .is_ok()
+                {
+                    let _ = ack_rx.recv();
+                }
+                drop(tx);
 
-        // 2. Decrement active page count and reap the worker thread if it was the last page.
-        let worker_to_stop = {
-            let mut guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(worker) = guard.as_mut() {
-                if worker.generation == self.worker_gen {
-                    worker.active_pages = worker.active_pages.saturating_sub(1);
-                    if worker.active_pages == 0 {
-                        guard.take()
+                let worker_to_stop = {
+                    let mut guard = JS_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(worker) = guard.as_mut() {
+                        if worker.generation == *worker_gen {
+                            worker.active_pages = worker.active_pages.saturating_sub(1);
+                            if worker.active_pages == 0 {
+                                guard.take()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
+                };
 
-        if let Some(mut worker) = worker_to_stop {
-            let _ = worker.tx.send(JsWorkerCmd::Shutdown);
-            drop(worker.tx);
-            if let Some(join) = worker.join.take() {
-                if join.thread().id() != std::thread::current().id() {
-                    let _ = join.join();
+                if let Some(mut worker) = worker_to_stop {
+                    let _ = worker.tx.send(JsWorkerCmd::Shutdown);
+                    drop(worker.tx);
+                    if let Some(join) = worker.join.take() {
+                        if join.thread().id() != std::thread::current().id() {
+                            let _ = join.join();
+                        }
+                    }
                 }
             }
         }

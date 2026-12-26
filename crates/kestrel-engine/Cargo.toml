@@ -8,6 +8,7 @@ description = "Arena DOM, CSS cascade, Taffy layout, and Boa JavaScript browser 
 
 [dependencies]
 kestrel-types.workspace = true
+kestrel-js.workspace = true
 html5ever.workspace = true
 markup5ever.workspace = true
 tendril.workspace = true

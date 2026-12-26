@@ -7,7 +7,7 @@ status: active
 
 # Kestrel Brain — Master Map of Content (MOC)
 
-> **Bu kasa (vault) nedir?** Kestrel (~57.3K satır saf-Rust + Android Kotlin) büyürken hem insan geliştiricinin hem de AI kodlama ajanlarının **kafasının karışmaması**, mimari kuralları unutmaması ve modüller arası sözleşmeleri saniyeler içinde görebilmesi için tasarlanmış canlı hafıza ve mimari haritasıdır.
+> **Bu kasa (vault) nedir?** Kestrel (~68.1K satır saf-Rust + Android Kotlin) büyürken hem insan geliştiricinin hem de AI kodlama ajanlarının **kafasının karışmaması**, mimari kuralları unutmaması ve modüller arası sözleşmeleri saniyeler içinde görebilmesi için tasarlanmış canlı hafıza ve mimari haritasıdır.
 
 ---
 
@@ -33,12 +33,13 @@ status: active
 | :--- | :--- | :--- |
 | **Ortak Arayüzler** | [[kestrel-types]] | Paylaşılan DTO, `DisplayList`, `SearchBackend`, `RequestFilter`, Omnibox sınıflandırıcı |
 | **Ağ & Kalkan** | [[kestrel-net]] | `rustls` HTTP/2, **<500 ns** YouTube/Reddit/Global `AdBlockEngine`, `CosmeticFilterEngine`, `strip_tracking_params`, `redb` önbellek |
-| **Tarayıcı Motoru** | [[kestrel-engine]] | `html5ever` 64B `ArenaDom`, CSS3/Cascade, `taffy` Flex/Grid, `boa_engine` (yakında [[MOC-Kestrel-JS]] ile değişecek!) |
+| **JS Motoru (Yeni!)** | [[kestrel-js]] | **8-byte NaN-boxed**, Hidden Class `ShapeTable`, Own+Proto Monomorfik IC, Tri-Color Arena GC, doğal-`Send`, **0 `unsafe`** ES2024 Bytecode VM |
+| **Tarayıcı Motoru** | [[kestrel-engine]] | `html5ever` 64B `ArenaDom`, CSS3/Cascade, `taffy` Flex/Grid, varsayılan [[kestrel-js]] DOM köprüsü (0 worker thread) + `boa_engine` lockstep doğrulama |
 | **Grafik & Tipografi** | [[kestrel-render]] | `tiny-skia` sıfır-kopya `rasterize_into_slice`, `fontdue` + `unicode-bidi` RTL, lazy 0B açılış, `trim_memory_aggressive` |
 | **Arama Çekirdeği** | [[kestrel-search-core]] | `tantivy` N-shard, Türkçe/18-dil + CJK tokenizer, 64-bit SimHash LSH, `redb` WebGraph PageRank/HostRank, AI-slop anti-spam |
 | **Crawler & Sunucu** | [[kestrel-crawler]] | `kestrel-searchd`, RFC 9309 `robots.txt`, SSRF koruması, `redb` frontier, `axum` + `governor` bot kalkanı |
-| **Android Köprüsü** | [[kestrel-android]] | 69 KiB tembel `HybridBrowserSession`, **23 JNI sembolü**, `arm64-v8a` (9.2 MiB) + `x86_64` (10.7 MiB) |
-| **CLI & Benchmark** | [[kestrel-cli]] | `browse`, çevrimdışı `demo-e2e` ve 5 aşamalı `--release` benchmark paketi |
+| **Android Köprüsü** | [[kestrel-android]] | 69 KiB tembel `HybridBrowserSession`, **23 JNI sembolü**, `arm64-v8a` + `x86_64` |
+| **CLI & Benchmark** | [[kestrel-cli]] | `browse`, çevrimdışı `demo-e2e` ve Benchmark A–E (`kestrel-js` vs `boa_engine` dahil) |
 
 ---
 

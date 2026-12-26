@@ -5,7 +5,7 @@ updated: 2026-12-26
 
 # AI Session Bootstrap — Her Oturumda İLK Okunacak Protokol
 
-> **Amaç:** Yeni bir oturum veya `/swarm` işçisi başladığında tüm 57K satırlık depoyu baştan taramak yerine **60 saniyede** tam mimari bağlama oturmak, kritik sözleşmeleri asla bozmamak ve değişiklik sonrası beyni güncel tutmak.
+> **Amaç:** Yeni bir oturum veya `/swarm` işçisi başladığında tüm 68K satırlık depoyu baştan taramak yerine **60 saniyede** tam mimari bağlama oturmak, kritik sözleşmeleri asla bozmamak ve değişiklik sonrası beyni güncel tutmak.
 
 ---
 
@@ -17,7 +17,7 @@ Her oturumda mutlaka oku:
 
 | Çalışılacak Alan | Okunacak Notlar |
 | :--- | :--- |
-| **Kendi JS Motorumuz (`kestrel-js`)** | [[MOC-Kestrel-JS]], [[JS-Engine-Architecture-Spec]], [[JS-Test262-Milestones]], [[ADR-005-Custom-Rust-JS-Engine-Over-Boa]], [[kestrel-engine]] |
+| **Kendi JS Motorumuz (`kestrel-js`)** | [[kestrel-js]], [[MOC-Kestrel-JS]], [[JS-Engine-Architecture-Spec]], [[JS-Test262-Milestones]], [[ADR-005-Custom-Rust-JS-Engine-Over-Boa]], [[kestrel-engine]] |
 | **Android UI / WebView / RAM** | [[Android-Hybrid-Shell]], [[JNI-23-Symbol-Contract]], [[Memory-Budget-And-Idle-RAM-Diet]], [[YouTube-Reddit-Compatibility-Checklist]] |
 | **Rust JNI Köprüsü (`kestrel-android`)** | [[kestrel-android]], [[JNI-23-Symbol-Contract]], [[Memory-Budget-And-Idle-RAM-Diet]] |
 | **Ağ, AdBlock & Kozmetik Filtre** | [[kestrel-net]], [[YouTube-Reddit-Compatibility-Checklist]], [[Hybrid-Dual-Engine-Architecture]] |

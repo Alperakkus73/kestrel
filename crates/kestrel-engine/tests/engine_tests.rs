@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use kestrel_engine::{
     ArenaDom, BrowserEngine, Color, ConsoleLevel, DisplayCommand, DisplayMode, EngineConfig,
-    EnginePage, JsConfig, JsRuntime, SearchHit, SearchResponse, TapOutcome, TextMeasurer, Viewport,
-    render_error_page_html, render_serp_html, render_start_page_html,
+    EnginePage, JsConfig, JsEngineKind, JsRuntime, SearchHit, SearchResponse, TapOutcome,
+    TextMeasurer, Viewport, render_error_page_html, render_serp_html, render_start_page_html,
 };
 
 fn assert_send_sync<T: Send + Sync>() {}
@@ -1043,10 +1043,160 @@ fn engine_page_hibernate_js_and_trim_memory_preserve_display_list_and_reclaim_ra
         "estimated_memory_bytes must include DOM + style + layout + display list"
     );
 
-    // Re-evaluating JS on a hibernated page transparently respawns Boa and works cleanly!
+    // Re-evaluating JS on a hibernated page transparently respawns JS and works cleanly!
     let val = page.eval_js("10 + 32").expect("eval_js after hibernate");
     assert_eq!(val, "42");
     assert!(page.has_active_js());
     page.hibernate_js();
     assert!(!page.has_active_js());
 }
+
+#[test]
+fn lockstep_differential_kestrel_js_vs_boa_full_dom_parity() {
+    let html = r##"<!DOCTYPE html>
+    <html>
+    <head>
+        <title>Diff Start</title>
+        <style>
+            body { margin: 0; padding: 8px; }
+            .done { color: #059669; }
+            #action { display: block; width: 180px; height: 40px; }
+            #parent { display: block; padding: 4px; }
+            #stop-btn { display: block; width: 180px; height: 40px; }
+        </style>
+    </head>
+    <body>
+        <h1 id="hdr">Start</h1>
+        <ul id="list"></ul>
+        <div id="frag"></div>
+        <button id="action">Run</button>
+        <div id="parent"><button id="stop-btn">Stop</button></div>
+        <p id="out"></p>
+        <script>
+            document.title = "Lockstep OK";
+            const hdr = document.getElementById("hdr");
+            hdr.textContent = "Hydrated";
+            hdr.style.backgroundColor = "#0ea5e9";
+            hdr.classList.add("done");
+
+            const items = ["Rust", "Kestrel", "JS"];
+            const list = document.querySelector("#list");
+            for (const label of items) {
+                const li = document.createElement("li");
+                li.textContent = label.toUpperCase();
+                list.appendChild(li);
+            }
+
+            document.getElementById("frag").innerHTML = "<span class=\"chip\"><em>Parsed</em></span>";
+            localStorage.setItem("engine_test", "ok");
+            console.log("init", items.length, localStorage.getItem("engine_test"));
+
+            let count = 0;
+            document.getElementById("action").addEventListener("click", (e) => {
+                count += 1;
+                e.preventDefault();
+                document.getElementById("out").textContent = `clicks:${count}:${hdr.classList.contains("done")}`;
+            });
+            document.getElementById("parent").addEventListener("click", () => {
+                document.getElementById("out").textContent += "|bubbled";
+            });
+            document.getElementById("stop-btn").addEventListener("click", (e) => {
+                e.stopPropagation();
+                document.getElementById("out").textContent = "stopped";
+            });
+        </script>
+    </body>
+    </html>"##;
+
+    let run_with = |kind: JsEngineKind| {
+        let cfg = EngineConfig {
+            js: JsConfig {
+                engine: kind,
+                ..JsConfig::default()
+            },
+            ..EngineConfig::default()
+        };
+        let engine = BrowserEngine::with_config(cfg);
+        let mut page = engine.load_html(
+            "https://diff.kestrel.dev/app",
+            html,
+            &[],
+            &[],
+            Viewport::new(390, 844, 2.0),
+        );
+        assert!(
+            page.js_errors.is_empty(),
+            "{kind:?} had JS errors: {:?}",
+            page.js_errors
+        );
+
+        let mem_active = page.estimated_memory_bytes();
+
+        // Tap #action twice
+        let act_id = page.dom().get_element_by_id("action").unwrap();
+        let act_rect = page.layout_result().rect_of(act_id).unwrap();
+        let tap1 = page.handle_tap(act_rect.x + 10.0, act_rect.y + 10.0, 0.0);
+        let tap2 = page.handle_tap(act_rect.x + 10.0, act_rect.y + 10.0, 0.0);
+        let out_id = page.dom().get_element_by_id("out").unwrap();
+        let after_action = page.dom().text_content(out_id);
+
+        // Tap #stop-btn -> must stopPropagation so #parent does not append "|bubbled"
+        let stop_id = page.dom().get_element_by_id("stop-btn").unwrap();
+        let stop_rect = page.layout_result().rect_of(stop_id).unwrap();
+        let tap3 = page.handle_tap(stop_rect.x + 10.0, stop_rect.y + 10.0, 0.0);
+        let after_stop = page.dom().text_content(out_id);
+
+        let eval_res = page
+            .eval_js("document.querySelectorAll('#list li').map(el => el.textContent).join(',')")
+            .unwrap();
+        let hdr_id = page.dom().get_element_by_id("hdr").unwrap();
+        let hdr_bg = page.style_tree().get(hdr_id).background_color;
+        let hdr_fg = page.style_tree().get(hdr_id).color;
+        let frag_em = page
+            .dom()
+            .query_selector("#frag span.chip em")
+            .map(|id| page.dom().text_content(id));
+
+        (
+            page.title.clone(),
+            page.console_logs.clone(),
+            page.local_storage.get("engine_test").cloned(),
+            tap1,
+            tap2,
+            tap3,
+            after_action,
+            after_stop,
+            eval_res,
+            hdr_bg,
+            hdr_fg,
+            frag_em,
+            mem_active,
+        )
+    };
+
+    let kestrel_res = run_with(JsEngineKind::KestrelJs);
+    let boa_res = run_with(JsEngineKind::Boa);
+
+    assert_eq!(kestrel_res.0, boa_res.0, "document.title mismatch");
+    assert_eq!(kestrel_res.1, boa_res.1, "console.log mismatch");
+    assert_eq!(kestrel_res.2, boa_res.2, "localStorage mismatch");
+    assert_eq!(kestrel_res.3, boa_res.3, "tap1 mismatch");
+    assert_eq!(kestrel_res.4, boa_res.4, "tap2 mismatch");
+    assert_eq!(kestrel_res.5, boa_res.5, "tap3 mismatch");
+    assert_eq!(kestrel_res.6, boa_res.6, "click handler DOM text mismatch");
+    assert_eq!(kestrel_res.7, boa_res.7, "stopPropagation mismatch");
+    assert_eq!(kestrel_res.8, boa_res.8, "querySelectorAll eval mismatch");
+    assert_eq!(kestrel_res.9, boa_res.9, "style Proxy backgroundColor mismatch");
+    assert_eq!(kestrel_res.10, boa_res.10, "classList color mismatch");
+    assert_eq!(kestrel_res.11, boa_res.11, "innerHTML fragment mismatch");
+    assert_eq!(kestrel_res.8, "RUST,KESTREL,JS");
+
+    // Verify KestrelJs live page RAM is dramatically smaller (>5x lighter) than Boa!
+    assert!(
+        kestrel_res.12 * 5 < boa_res.12,
+        "Expected KestrelJs active page memory ({} B) to be >5x smaller than Boa ({} B)",
+        kestrel_res.12,
+        boa_res.12
+    );
+}
+

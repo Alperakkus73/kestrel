@@ -1,0 +1,11 @@
+[package]
+name = "kestrel-js"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ultra-lightweight pure-Rust ECMAScript engine with 8-byte NaN-boxing, Hidden Classes, Arena Mark-Sweep GC, and Bytecode VM + Inline Caches"
+
+[dependencies]
+ahash = { workspace = true }
+thiserror = { workspace = true }

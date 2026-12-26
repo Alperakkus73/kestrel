@@ -111,7 +111,13 @@ fn benchmark_suite_runs_and_exports_json() {
     assert!(report.js_hibernation.has_active_js_before);
     assert!(!report.js_hibernation.has_active_js_after);
     assert!(report.js_hibernation.dom_and_display_list_preserved);
-    assert!(report.js_hibernation.bytes_reclaimed_by_hibernate >= 1_048_576);
+    assert!(report.js_hibernation.bytes_reclaimed_by_hibernate >= 32 * 1024);
+
+    // Benchmark E: kestrel-js vs boa_engine head-to-head
+    assert!(report.kestrel_js_vs_boa.kestrel_idle_bytes < 160 * 1024);
+    assert!(report.kestrel_js_vs_boa.kestrel_ic_hit_rate_pct > 90.0);
+    assert!(report.kestrel_js_vs_boa.kestrel_shapes_for_5k_objs < 32);
+    assert!(report.kestrel_js_vs_boa.page_ram_reduction_vs_boa_x > 5.0);
 
     // Existing benchmarks preserved
     assert_eq!(report.adblock.total_lookups, 100_000);
@@ -128,6 +134,7 @@ fn benchmark_suite_runs_and_exports_json() {
     assert_eq!(parsed["youtube_reddit_shield"]["false_blocks"], 0);
     assert_eq!(parsed["zero_copy_mobile_render"]["post_trim_renderer_bytes"], 0);
     assert_eq!(parsed["js_hibernation"]["has_active_js_after"], false);
+    assert!(parsed["kestrel_js_vs_boa"]["kestrel_idle_bytes"].as_u64().unwrap_or(u64::MAX) < 160 * 1024);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

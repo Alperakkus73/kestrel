@@ -27,7 +27,24 @@ updated: 2026-12-26
 
 ---
 
-## Sıradaki Hedef Satır (v3 — `kestrel-js` Faz 4 Sonrası)
-- `kestrel-js` boşta heap: **`0 B`**
-- `libkestrel_android.so` (`arm64-v8a`): `boa_engine` kaldırıldığında hedef **`< 7.0 MiB`**
-- `kestrel-js` vs `boa_engine` mikro-benchmark: hedef **2×+ daha hızlı sıcak döngü** ve **2×+ daha düşük JS heap**
+## v2.1 (`kestrel-js` v0.1 Varsayılan — 2026-12-26) — Benchmark E: `kestrel-js` vs `boa_engine`
+
+| Metrik | `kestrel-js` v0.1 (Saf Rust) | `boa_engine 0.20` | Kazanç |
+| :--- | ---: | ---: | :--- |
+| **Boşta Yeni VM Heap** | **59.7 KiB** (`61.138 B`) | ~1.000+ KiB | Ultra-hafif 8B NaN-boxing + dict singletons |
+| **Soğuk VM Başlatma** | **116.4 µs** | 475.7 µs | **4.09× daha hızlı** |
+| **5K Nesne + 10K Sıcak Okuma** | **7.65 ms** | 15.67 ms | **2.05× daha hızlı** |
+| **5K Nesne Hidden Class Sayısı** | **3 Shape** | — | Tek geçiş ağacı paylaşımı |
+| **Monomorfik Own + Proto IC İsabeti** | **%99.975** (`19.996` / `20.001`) | — | Öz-özellik + 1-hop prototip + `Array.length` |
+| **Aktif JS DOM Sayfa RAM** | **93.8 KiB** (**0 OS worker**) | 1.030.5 KiB (+1 worker) | **11.0× daha hafif** |
+| **`hibernate_js()` Süresi** | **0.020 ms** (`-87.3 KiB`) | 0.45 ms (`-1.00 MiB`) | **22.5× daha hızlı uyutma** |
+| **Toplam Workspace Testi** | **153 / 153 PASS** | 130 / 130 PASS (v2) | +23 test (22 `kestrel-js` + 1 lockstep) |
+
+- Diğer v2.1 `--release` doğrulamaları: Boşta çekirdek `68.86 KiB`, Ön-Lite `VmRSS` `6.63 MiB`, YT+Reddit Shield `48/48 (%100)` @ `441.7 ns`, Lite render `3.15 ms (318 FPS)` / trim `0 B`, 4-shard arama `4.243 belge/sn` (P50 `1.92 ms` / P99 `3.07 ms`), `demo-e2e` `743.03 ms` (`10/10 PASS`).
+
+---
+
+## Sıradaki Hedef Satır (v3 — `boa_engine` Kaldırma + Test262 + ARM64 Baseline JIT)
+- `boa_engine` workspace bağımlılığı kaldırıldığında `libkestrel_android.so` (`arm64-v8a`) hedefi: **`< 7.0 MiB`**
+- Polimorfik IC (4 girişli PIC) + ARM64 Baseline JIT ile sıcak döngü hedefi: **`< 2.0 ms`** (>7× vs Boa)
+- Resmi TC39 Test262 otomatik uyumluluk raporu + `fetch`/`URL`/`MutationObserver` Web API genişlemesi
