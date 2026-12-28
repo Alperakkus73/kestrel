@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use thiserror::Error;
 
 use crate::builtins;
@@ -12,10 +12,14 @@ use crate::builtins::regexp::CompiledRegex;
 use crate::bytecode::Op;
 use crate::compiler::Compiler;
 use crate::heap::{
-    Heap, HeapStats, JsObject, NativeFnId, ObjectKind, PromiseState, SlotValue, UpvalueCell,
-    UpvalueId,
+    Heap, HeapStats, JsObject, NativeFnId, ObjectKind, PromiseState, SlotValue, TypedArrayKind,
+    UpvalueCell, UpvalueId,
 };
 use crate::interner::StringInterner;
+use crate::module::{
+    collect_module_dependencies, normalize_module_specifier, resolve_specifier,
+    InMemoryModuleLoader, ModuleLoader,
+};
 use crate::parser::Parser;
 use crate::shape::{PropFlags, ShapeId};
 use crate::value::{
@@ -121,12 +125,24 @@ pub struct JsEngine {
     pub number_proto: ObjId,
     pub boolean_proto: ObjId,
     pub error_proto: ObjId,
+    pub type_error_proto: ObjId,
+    pub reference_error_proto: ObjId,
+    pub range_error_proto: ObjId,
+    pub syntax_error_proto: ObjId,
+    pub uri_error_proto: ObjId,
+    pub eval_error_proto: ObjId,
     pub promise_proto: ObjId,
     pub map_proto: ObjId,
     pub set_proto: ObjId,
     pub regexp_proto: ObjId,
     pub date_proto: ObjId,
+    pub array_buffer_proto: ObjId,
+    pub typed_array_proto: ObjId,
+    pub data_view_proto: ObjId,
+    pub typed_array_protos: [ObjId; 9],
+    pub iterator_proto: ObjId,
     pub symbol_iterator: SymId,
+    pub symbol_to_string_tag: SymId,
 
     // VM runtime state
     stack: Vec<JsValue>,
@@ -148,6 +164,12 @@ pub struct JsEngine {
 
     /// Optional typed host state (e.g. `kestrel-engine` DOM bridge state), naturally `Send`!
     host_data: Option<Box<dyn Any + Send>>,
+
+    // ES2024 Module Graph state
+    module_loader: Option<Box<dyn ModuleLoader>>,
+    in_memory_modules: InMemoryModuleLoader,
+    module_cache: AHashMap<String, ObjId>,
+    current_module_url: Option<String>,
 }
 
 impl JsEngine {
@@ -182,6 +204,24 @@ impl JsEngine {
         let error_proto = heap
             .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
             .expect("initial error_proto");
+        let type_error_proto = heap
+            .alloc_object(JsObject::new_dict(Some(error_proto), ObjectKind::Ordinary))
+            .expect("initial type_error_proto");
+        let reference_error_proto = heap
+            .alloc_object(JsObject::new_dict(Some(error_proto), ObjectKind::Ordinary))
+            .expect("initial reference_error_proto");
+        let range_error_proto = heap
+            .alloc_object(JsObject::new_dict(Some(error_proto), ObjectKind::Ordinary))
+            .expect("initial range_error_proto");
+        let syntax_error_proto = heap
+            .alloc_object(JsObject::new_dict(Some(error_proto), ObjectKind::Ordinary))
+            .expect("initial syntax_error_proto");
+        let uri_error_proto = heap
+            .alloc_object(JsObject::new_dict(Some(error_proto), ObjectKind::Ordinary))
+            .expect("initial uri_error_proto");
+        let eval_error_proto = heap
+            .alloc_object(JsObject::new_dict(Some(error_proto), ObjectKind::Ordinary))
+            .expect("initial eval_error_proto");
         let promise_proto = heap
             .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
             .expect("initial promise_proto");
@@ -197,10 +237,32 @@ impl JsEngine {
         let date_proto = heap
             .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
             .expect("initial date_proto");
+        let array_buffer_proto = heap
+            .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
+            .expect("initial array_buffer_proto");
+        let typed_array_proto = heap
+            .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
+            .expect("initial typed_array_proto");
+        let data_view_proto = heap
+            .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
+            .expect("initial data_view_proto");
+        let mut typed_array_protos = [ObjId(0); 9];
+        for slot in &mut typed_array_protos {
+            *slot = heap
+                .alloc_object(JsObject::new_dict(
+                    Some(typed_array_proto),
+                    ObjectKind::Ordinary,
+                ))
+                .expect("initial typed_array sub-proto");
+        }
+        let iterator_proto = heap
+            .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
+            .expect("initial iterator_proto");
         let global = heap
             .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
             .expect("initial global");
         let symbol_iterator = heap.alloc_symbol(Some("Symbol.iterator".to_owned()));
+        let symbol_to_string_tag = heap.alloc_symbol(Some("Symbol.toStringTag".to_owned()));
 
         let mut engine = Self {
             heap,
@@ -213,12 +275,24 @@ impl JsEngine {
             number_proto,
             boolean_proto,
             error_proto,
+            type_error_proto,
+            reference_error_proto,
+            range_error_proto,
+            syntax_error_proto,
+            uri_error_proto,
+            eval_error_proto,
             promise_proto,
             map_proto,
             set_proto,
             regexp_proto,
             date_proto,
+            array_buffer_proto,
+            typed_array_proto,
+            data_view_proto,
+            typed_array_protos,
+            iterator_proto,
             symbol_iterator,
+            symbol_to_string_tag,
             stack: Vec::with_capacity(128),
             frames: Vec::with_capacity(16),
             open_upvalues: Vec::new(),
@@ -232,6 +306,10 @@ impl JsEngine {
             ic_misses: 0,
             console_output: Vec::new(),
             host_data: None,
+            module_loader: None,
+            in_memory_modules: InMemoryModuleLoader::new(),
+            module_cache: AHashMap::new(),
+            current_module_url: None,
         };
 
         builtins::install_builtins(&mut engine);
@@ -283,15 +361,20 @@ impl JsEngine {
 
     /// Parse, compile, execute a script, drain Promises/microtasks, and return completion value.
     pub fn eval(&mut self, source: &str) -> Result<JsValue, JsError> {
-        self.reset_execution_counters();
+        let is_top_level = self.frames.is_empty();
+        if is_top_level {
+            self.reset_execution_counters();
+        }
         let program = Parser::parse(source).map_err(|e| JsError::SyntaxError(e.to_string()))?;
         let proto_idx = Compiler::compile_program(&program, &mut self.heap, &mut self.interner)
             .map_err(|e| JsError::SyntaxError(e.to_string()))?;
 
         let result = self.run_script_proto(proto_idx)?;
-        self.drain_microtasks()?;
-        if self.heap.should_gc() {
-            self.gc_collect();
+        if is_top_level {
+            self.drain_microtasks()?;
+            if self.heap.should_gc() {
+                self.gc_collect();
+            }
         }
         Ok(result)
     }
@@ -300,6 +383,130 @@ impl JsEngine {
     pub fn eval_to_string(&mut self, source: &str) -> Result<String, JsError> {
         let val = self.eval(source)?;
         Ok(self.value_to_string(val))
+    }
+
+    /// Install a host-pluggable ES2024 module loader (`Send + Sync`).
+    pub fn set_module_loader(&mut self, loader: Box<dyn ModuleLoader>) {
+        self.module_loader = Some(loader);
+    }
+
+    /// Register an in-memory ES module source under `specifier` (takes precedence over external loader).
+    pub fn register_module(
+        &mut self,
+        specifier: impl Into<String>,
+        source: impl Into<String>,
+    ) {
+        self.in_memory_modules.insert(specifier, source);
+    }
+
+    /// Parse, link, evaluate an ES2024 module (`specifier`, `source`), cache its namespace, and drain microtasks.
+    pub fn eval_module(&mut self, specifier: &str, source: &str) -> Result<ObjId, JsError> {
+        let resolved = normalize_module_specifier(specifier);
+        if self.frames.is_empty() {
+            self.reset_execution_counters();
+        }
+        let program =
+            Parser::parse_module(source).map_err(|e| JsError::SyntaxError(e.to_string()))?;
+
+        // Allocate & cache namespace object BEFORE loading dependencies to support circular imports!
+        let ns_obj = self.alloc_dict_object()?;
+        self.module_cache.insert(resolved.clone(), ns_obj);
+
+        let dep_specs = collect_module_dependencies(&program);
+        let mut dep_vals = Vec::with_capacity(dep_specs.len());
+        for dep in &dep_specs {
+            match self.load_module(Some(&resolved), dep) {
+                Ok(dep_ns) => dep_vals.push(JsValue::from_obj_id(dep_ns)),
+                Err(e) => {
+                    self.module_cache.remove(&resolved);
+                    return Err(e);
+                }
+            }
+        }
+
+        let proto_idx = match Compiler::compile_module(
+            &program,
+            &dep_specs,
+            &mut self.heap,
+            &mut self.interner,
+        ) {
+            Ok(idx) => idx,
+            Err(e) => {
+                self.module_cache.remove(&resolved);
+                return Err(JsError::SyntaxError(e.to_string()));
+            }
+        };
+
+        let deps_arr = self.alloc_array(dep_vals)?;
+        let prev_url = self.current_module_url.replace(resolved.clone());
+        let run_res = self.run_closure_frame(
+            proto_idx,
+            None,
+            JsValue::UNDEFINED,
+            &[JsValue::from_obj_id(ns_obj), deps_arr],
+            false,
+        );
+        self.current_module_url = prev_url;
+
+        if let Err(e) = run_res {
+            self.module_cache.remove(&resolved);
+            return Err(e);
+        }
+
+        if self.frames.is_empty() {
+            self.drain_microtasks()?;
+            if self.heap.should_gc() {
+                self.gc_collect();
+            }
+        }
+        Ok(ns_obj)
+    }
+
+    /// Resolve, load (with cache reuse), and evaluate an ES2024 module by specifier.
+    pub fn load_module(
+        &mut self,
+        referrer: Option<&str>,
+        specifier: &str,
+    ) -> Result<ObjId, JsError> {
+        let resolved = if let Some(ref loader) = self.module_loader {
+            loader
+                .resolve(referrer, specifier)
+                .map_err(JsError::TypeError)?
+        } else {
+            resolve_specifier(referrer, specifier)
+        };
+
+        if let Some(&cached) = self.module_cache.get(&resolved) {
+            return Ok(cached);
+        }
+
+        let source = if let Some(src) = self.in_memory_modules.get(&resolved) {
+            src.to_owned()
+        } else if let Some(ref loader) = self.module_loader {
+            loader.load(&resolved).map_err(JsError::TypeError)?
+        } else {
+            return Err(JsError::TypeError(format!(
+                "Cannot find module '{resolved}'"
+            )));
+        };
+
+        self.eval_module(&resolved, &source)
+    }
+
+    /// Dynamic `import(specifier)` returning a settled ES2024 `Promise`.
+    fn dynamic_import(&mut self, specifier: &str) -> Result<JsValue, JsError> {
+        let promise = self.alloc_promise()?;
+        let referrer = self.current_module_url.clone();
+        match self.load_module(referrer.as_deref(), specifier) {
+            Ok(ns_obj) => {
+                self.settle_promise(promise, false, JsValue::from_obj_id(ns_obj))?;
+            }
+            Err(err) => {
+                let reason = self.error_to_js_value(err)?;
+                self.settle_promise(promise, true, reason)?;
+            }
+        }
+        Ok(JsValue::from_obj_id(promise))
     }
 
     /// Format any `JsError` into a human-readable string (resolving thrown JS `Error` objects).
@@ -313,6 +520,59 @@ impl JsEngine {
                                 name.clone()
                             } else {
                                 format!("{name}: {message}")
+                            };
+                        }
+                        let name_k = self.interner.well_known.name;
+                        let msg_k = self.interner.well_known.message;
+                        let name_opt = obj
+                            .get_own_entry(name_k, &self.heap.shapes)
+                            .or_else(|| {
+                                obj.prototype
+                                    .and_then(|p| self.heap.get_obj(p))
+                                    .and_then(|po| po.get_own_entry(name_k, &self.heap.shapes))
+                            })
+                            .map(|(s, _)| self.value_to_string(s.as_data()));
+                        let msg_opt = obj
+                            .get_own_entry(msg_k, &self.heap.shapes)
+                            .map(|(s, _)| self.value_to_string(s.as_data()));
+                        if let Some(name) = name_opt {
+                            if let Some(msg) = msg_opt {
+                                return if msg.is_empty() {
+                                    name
+                                } else {
+                                    format!("{name}: {msg}")
+                                };
+                            }
+                            return name;
+                        }
+                        if let Some(msg) = msg_opt {
+                            let ctor_k = self.interner.well_known.constructor;
+                            let ctor_name = obj
+                                .get_own_entry(ctor_k, &self.heap.shapes)
+                                .or_else(|| {
+                                    obj.prototype
+                                        .and_then(|p| self.heap.get_obj(p))
+                                        .and_then(|po| po.get_own_entry(ctor_k, &self.heap.shapes))
+                                })
+                                .and_then(|(s, _)| s.as_data().as_obj_id())
+                                .and_then(|cid| self.heap.get_obj(cid))
+                                .and_then(|co| match &co.kind {
+                                    ObjectKind::Closure { proto_idx, .. } => Some(
+                                        self.interner
+                                            .resolve(self.heap.protos[*proto_idx as usize].name)
+                                            .to_owned(),
+                                    ),
+                                    ObjectKind::NativeFunction { name, .. } => {
+                                        Some(self.interner.resolve(*name).to_owned())
+                                    }
+                                    _ => None,
+                                })
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "Error".to_owned());
+                            return if msg.is_empty() {
+                                ctor_name
+                            } else {
+                                format!("{ctor_name}: {msg}")
                             };
                         }
                     }
@@ -362,7 +622,8 @@ impl JsEngine {
         let mut root_vals: Vec<JsValue> =
             Vec::with_capacity(self.stack.len() + self.frames.len() * 2 + self.microtasks.len());
         root_vals.extend_from_slice(&self.stack);
-        let mut root_objs: Vec<ObjId> = Vec::with_capacity(16 + self.extra_roots.len());
+        let mut root_objs: Vec<ObjId> =
+            Vec::with_capacity(36 + self.extra_roots.len() + self.module_cache.len());
         root_objs.extend_from_slice(&[
             self.global,
             self.object_proto,
@@ -372,13 +633,25 @@ impl JsEngine {
             self.number_proto,
             self.boolean_proto,
             self.error_proto,
+            self.type_error_proto,
+            self.reference_error_proto,
+            self.range_error_proto,
+            self.syntax_error_proto,
+            self.uri_error_proto,
+            self.eval_error_proto,
             self.promise_proto,
             self.map_proto,
             self.set_proto,
             self.regexp_proto,
             self.date_proto,
+            self.array_buffer_proto,
+            self.typed_array_proto,
+            self.data_view_proto,
+            self.iterator_proto,
         ]);
+        root_objs.extend_from_slice(&self.typed_array_protos);
         root_objs.extend_from_slice(&self.extra_roots);
+        root_objs.extend(self.module_cache.values().copied());
 
         for f in &self.frames {
             root_vals.push(f.this_val);
@@ -455,6 +728,77 @@ impl JsEngine {
         Ok(JsValue::from_obj_id(id))
     }
 
+    /// Allocate an `ArrayBuffer` owning `data` (respecting `max_heap_bytes`).
+    pub fn alloc_array_buffer(&mut self, data: Vec<u8>) -> Result<ObjId, JsError> {
+        self.alloc_object(JsObject::new(
+            Some(self.array_buffer_proto),
+            ObjectKind::ArrayBuffer { data },
+        ))
+    }
+
+    /// Allocate a `TypedArray` view over `buffer` at `byte_offset` with `length` elements.
+    pub fn alloc_typed_array(
+        &mut self,
+        kind: TypedArrayKind,
+        buffer: ObjId,
+        byte_offset: usize,
+        length: usize,
+    ) -> Result<ObjId, JsError> {
+        let proto = self.typed_array_protos[kind as usize];
+        self.alloc_object(JsObject::new(
+            Some(proto),
+            ObjectKind::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            },
+        ))
+    }
+
+    /// Convenience helper allocating a `Uint8Array` owning `bytes` (`TextEncoder`, `fetch`, etc.).
+    pub fn alloc_uint8_array_from_bytes(&mut self, bytes: Vec<u8>) -> Result<ObjId, JsError> {
+        let len = bytes.len();
+        let buf = self.alloc_array_buffer(bytes)?;
+        self.alloc_typed_array(TypedArrayKind::Uint8, buf, 0, len)
+    }
+
+    /// Copy raw bytes from an `ArrayBuffer`, `TypedArray`, or `DataView` `JsValue`.
+    pub fn read_bytes_from_view(&self, val: JsValue) -> Option<Vec<u8>> {
+        let oid = val.as_obj_id()?;
+        let obj = self.heap.get_obj(oid)?;
+        match &obj.kind {
+            ObjectKind::ArrayBuffer { data } => Some(data.clone()),
+            ObjectKind::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } => {
+                let byte_len = length.saturating_mul(kind.elem_size());
+                let Some(ObjectKind::ArrayBuffer { data }) =
+                    self.heap.get_obj(*buffer).map(|o| &o.kind)
+                else {
+                    return None;
+                };
+                Some(data.get(*byte_offset..*byte_offset + byte_len)?.to_vec())
+            }
+            ObjectKind::DataView {
+                buffer,
+                byte_offset,
+                byte_length,
+            } => {
+                let Some(ObjectKind::ArrayBuffer { data }) =
+                    self.heap.get_obj(*buffer).map(|o| &o.kind)
+                else {
+                    return None;
+                };
+                Some(data.get(*byte_offset..*byte_offset + *byte_length)?.to_vec())
+            }
+            _ => None,
+        }
+    }
+
     pub fn alloc_string_val(&mut self, s: String) -> Result<JsValue, JsError> {
         if s.is_empty() {
             return Ok(JsValue::from_key_id(self.interner.well_known.empty));
@@ -473,19 +817,33 @@ impl JsEngine {
     }
 
     pub fn alloc_error(&mut self, name: &str, message: &str) -> Result<ObjId, JsError> {
+        let (proto, custom_name) = match name {
+            "Error" => (self.error_proto, false),
+            "TypeError" => (self.type_error_proto, false),
+            "ReferenceError" => (self.reference_error_proto, false),
+            "RangeError" => (self.range_error_proto, false),
+            "SyntaxError" => (self.syntax_error_proto, false),
+            "URIError" => (self.uri_error_proto, false),
+            "EvalError" => (self.eval_error_proto, false),
+            _ => (self.error_proto, true),
+        };
         let id = self.alloc_object(JsObject::new(
-            Some(self.error_proto),
+            Some(proto),
             ObjectKind::Error {
                 name: name.to_owned(),
                 message: message.to_owned(),
             },
         ))?;
-        let name_val = self.alloc_string_val(name.to_owned())?;
-        let msg_val = self.alloc_string_val(message.to_owned())?;
-        let name_k = self.interner.well_known.name;
-        let msg_k = self.interner.well_known.message;
-        self.define_own_data(id, name_k, name_val, PropFlags::DATA_DEFAULT);
-        self.define_own_data(id, msg_k, msg_val, PropFlags::DATA_DEFAULT);
+        if custom_name {
+            let name_val = self.alloc_string_val(name.to_owned())?;
+            let name_k = self.interner.well_known.name;
+            self.define_own_data(id, name_k, name_val, PropFlags::DATA_NON_ENUM);
+        }
+        if !message.is_empty() {
+            let msg_val = self.alloc_string_val(message.to_owned())?;
+            let msg_k = self.interner.well_known.message;
+            self.define_own_data(id, msg_k, msg_val, PropFlags::DATA_NON_ENUM);
+        }
         Ok(id)
     }
 
@@ -523,6 +881,30 @@ impl JsEngine {
                 name: name_k,
                 arity,
                 tag,
+                is_constructor: true,
+            },
+        ))
+    }
+
+    /// Register a non-constructable built-in static/prototype method or getter (`is_constructor: false`).
+    pub fn register_static_method(
+        &mut self,
+        name: &str,
+        arity: u16,
+        tag: u64,
+        f: StaticNativeFn,
+    ) -> Result<ObjId, JsError> {
+        let fn_id = self.native_fns.len() as NativeFnId;
+        self.native_fns.push(NativeCallback::Static(f));
+        let name_k = self.interner.intern(name);
+        self.alloc_object(JsObject::new(
+            Some(self.function_proto),
+            ObjectKind::NativeFunction {
+                fn_id,
+                name: name_k,
+                arity,
+                tag,
+                is_constructor: false,
             },
         ))
     }
@@ -546,6 +928,7 @@ impl JsEngine {
                 name: name_k,
                 arity,
                 tag,
+                is_constructor: true,
             },
         ))
     }
@@ -567,6 +950,7 @@ impl JsEngine {
                 name: name_k,
                 arity,
                 tag,
+                is_constructor: true,
             },
         ))
     }
@@ -579,7 +963,7 @@ impl JsEngine {
         arity: u16,
         f: StaticNativeFn,
     ) -> Result<ObjId, JsError> {
-        let fn_obj = self.register_static_fn(name, arity, 0, f)?;
+        let fn_obj = self.register_static_method(name, arity, 0, f)?;
         let key = self.interner.intern(name);
         self.define_own_data(
             target,
@@ -599,7 +983,7 @@ impl JsEngine {
         tag: u64,
         f: StaticNativeFn,
     ) -> Result<ObjId, JsError> {
-        let fn_obj = self.register_static_fn(name, arity, tag, f)?;
+        let fn_obj = self.register_static_method(name, arity, tag, f)?;
         let key = self.interner.intern(name);
         self.define_own_data(
             target,
@@ -620,11 +1004,11 @@ impl JsEngine {
         setter: Option<StaticNativeFn>,
     ) -> Result<(), JsError> {
         let get_id = match getter {
-            Some(g) => Some(self.register_static_fn(&format!("get {name}"), 0, tag, g)?),
+            Some(g) => Some(self.register_static_method(&format!("get {name}"), 0, tag, g)?),
             None => None,
         };
         let set_id = match setter {
-            Some(s) => Some(self.register_static_fn(&format!("set {name}"), 1, tag, s)?),
+            Some(s) => Some(self.register_static_method(&format!("set {name}"), 1, tag, s)?),
             None => None,
         };
         let key = self.interner.intern(name);
@@ -641,6 +1025,60 @@ impl JsEngine {
         Ok(())
     }
 
+    /// Define a non-enumerable, configurable getter accessor (standard ES2024 prototype getter).
+    pub fn define_non_enum_getter(
+        &mut self,
+        target: ObjId,
+        name: &str,
+        tag: u64,
+        getter: StaticNativeFn,
+    ) -> Result<(), JsError> {
+        let get_id = self.register_static_method(&format!("get {name}"), 0, tag, getter)?;
+        let key = self.interner.intern(name);
+        self.heap.set_obj_property(
+            target,
+            key,
+            SlotValue::Accessor {
+                get: Some(get_id),
+                set: None,
+            },
+            PropFlags::from_bits(PropFlags::CONFIGURABLE | PropFlags::ACCESSOR),
+            true,
+        );
+        Ok(())
+    }
+
+    /// Returns `true` if `val` is a JS constructor (`new` / `Reflect.construct` target).
+    pub fn is_constructor(&self, val: JsValue) -> bool {
+        let mut cur = val.as_obj_id();
+        let mut depth = 0usize;
+        while let Some(oid) = cur {
+            if depth > 32 {
+                return false;
+            }
+            depth += 1;
+            let Some(obj) = self.heap.get_obj(oid) else {
+                return false;
+            };
+            match obj.kind {
+                ObjectKind::NativeFunction { is_constructor, .. }
+                | ObjectKind::Closure { is_constructor, .. } => return is_constructor,
+                ObjectKind::BoundFunction { target, .. } => cur = Some(target),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if the currently executing call frame is in strict mode.
+    #[inline]
+    pub fn is_strict_mode(&self) -> bool {
+        self.frames
+            .last()
+            .and_then(|f| self.heap.protos.get(f.proto_idx as usize))
+            .is_some_and(|p| p.strict)
+    }
+
     pub fn define_own_data(&mut self, target: ObjId, key: KeyId, val: JsValue, flags: PropFlags) {
         self.heap
             .set_obj_property(target, key, SlotValue::Data(val), flags, true);
@@ -648,7 +1086,7 @@ impl JsEngine {
 
     pub fn set_global(&mut self, name: &str, val: JsValue) {
         let key = self.interner.intern(name);
-        self.define_own_data(self.global, key, val, PropFlags::DATA_DEFAULT);
+        self.define_own_data(self.global, key, val, PropFlags::DATA_NON_ENUM);
     }
 
     pub fn get_global(&mut self, name: &str) -> Result<JsValue, JsError> {
@@ -762,6 +1200,25 @@ impl JsEngine {
                         }
                         parts.join(",")
                     }
+                    ObjectKind::TypedArray {
+                        kind,
+                        buffer,
+                        byte_offset,
+                        length,
+                    } => {
+                        let elems = crate::builtins::typed_array::read_all_ta_elements(
+                            self,
+                            *kind,
+                            *buffer,
+                            *byte_offset,
+                            *length,
+                        );
+                        elems
+                            .into_iter()
+                            .map(|e| self.value_to_string(e))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    }
                     ObjectKind::Closure { proto_idx, .. } => {
                         let name = self
                             .heap
@@ -819,6 +1276,9 @@ impl JsEngine {
         if let Some(sym) = val.as_sym_id() {
             if sym == self.symbol_iterator {
                 return self.interner.well_known.symbol_iterator;
+            }
+            if sym == self.symbol_to_string_tag {
+                return self.interner.well_known.symbol_to_string_tag;
             }
             let s = format!("@@sym_{}", sym.0);
             return self.interner.intern(&s);
@@ -1007,11 +1467,25 @@ impl JsEngine {
                         return Ok(elems.get(idx).copied().unwrap_or(JsValue::UNDEFINED));
                     }
                 }
-                ObjectKind::Map { entries } if key == self.interner.well_known.size => {
-                    return Ok(JsValue::from_usize(entries.len()));
-                }
-                ObjectKind::Set { entries } if key == self.interner.well_known.size => {
-                    return Ok(JsValue::from_usize(entries.len()));
+                ObjectKind::TypedArray {
+                    kind,
+                    buffer,
+                    byte_offset,
+                    length,
+                } => {
+                    let ks = self.interner.resolve(key);
+                    if let Ok(idx) = ks.parse::<usize>() {
+                        if idx >= *length {
+                            return Ok(JsValue::UNDEFINED);
+                        }
+                        let pos = *byte_offset + idx * kind.elem_size();
+                        if let Some(ObjectKind::ArrayBuffer { data }) =
+                            self.heap.get_obj(*buffer).map(|o| &o.kind)
+                        {
+                            return Ok(kind.read_elem(data, pos).unwrap_or(JsValue::UNDEFINED));
+                        }
+                        return Ok(JsValue::UNDEFINED);
+                    }
                 }
                 ObjectKind::RegExp { pattern, flags, .. } => {
                     if key == self.interner.well_known.source {
@@ -1024,10 +1498,16 @@ impl JsEngine {
                     }
                 }
                 ObjectKind::NativeFunction { name, arity, .. } => {
-                    if key == self.interner.well_known.name {
+                    if key == self.interner.well_known.name
+                        && (obj.fn_deleted_mask & JsObject::FN_DEL_NAME) == 0
+                        && obj.get_own_entry(key, &self.heap.shapes).is_none()
+                    {
                         return Ok(JsValue::from_key_id(*name));
                     }
-                    if key == self.interner.well_known.length {
+                    if key == self.interner.well_known.length
+                        && (obj.fn_deleted_mask & JsObject::FN_DEL_LENGTH) == 0
+                        && obj.get_own_entry(key, &self.heap.shapes).is_none()
+                    {
                         return Ok(JsValue::from_i32(*arity as i32));
                     }
                 }
@@ -1036,11 +1516,17 @@ impl JsEngine {
                     is_constructor,
                     ..
                 } => {
-                    if key == self.interner.well_known.name {
+                    if key == self.interner.well_known.name
+                        && (obj.fn_deleted_mask & JsObject::FN_DEL_NAME) == 0
+                        && obj.get_own_entry(key, &self.heap.shapes).is_none()
+                    {
                         let fn_name = self.heap.protos[*proto_idx as usize].name;
                         return Ok(JsValue::from_key_id(fn_name));
                     }
-                    if key == self.interner.well_known.length {
+                    if key == self.interner.well_known.length
+                        && (obj.fn_deleted_mask & JsObject::FN_DEL_LENGTH) == 0
+                        && obj.get_own_entry(key, &self.heap.shapes).is_none()
+                    {
                         let pc = self.heap.protos[*proto_idx as usize].param_count;
                         return Ok(JsValue::from_i32(pc as i32));
                     }
@@ -1104,6 +1590,22 @@ impl JsEngine {
         key: KeyId,
         val: JsValue,
     ) -> Result<(), JsError> {
+        let ok = self.set_property_checked(receiver, key, val)?;
+        if !ok && self.is_strict_mode() {
+            let kname = self.interner.resolve(key).to_owned();
+            return Err(JsError::TypeError(format!(
+                "Cannot assign to read-only or non-extensible property '{kname}'"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn set_property_checked(
+        &mut self,
+        receiver: JsValue,
+        key: KeyId,
+        val: JsValue,
+    ) -> Result<bool, JsError> {
         if receiver.is_nullish() {
             let kname = self.interner.resolve(key).to_owned();
             return Err(JsError::TypeError(format!(
@@ -1112,7 +1614,7 @@ impl JsEngine {
             )));
         }
         let Some(oid) = receiver.as_obj_id() else {
-            return Ok(()); // Sloppy primitive property set is a no-op
+            return Ok(false); // Sloppy no-op, strict throws TypeError
         };
 
         // Proxy `set` trap
@@ -1122,7 +1624,7 @@ impl JsEngine {
             let set_k = self.interner.well_known.set;
             let trap = self.get_property_on_obj(handler, JsValue::from_obj_id(handler), set_k)?;
             if self.is_callable(trap) {
-                self.call_value(
+                let res = self.call_value(
                     trap,
                     JsValue::from_obj_id(handler),
                     &[
@@ -1132,9 +1634,9 @@ impl JsEngine {
                         receiver,
                     ],
                 )?;
-                return Ok(());
+                return Ok(self.is_truthy(res));
             }
-            return self.set_property(JsValue::from_obj_id(target), key, val);
+            return self.set_property_checked(JsValue::from_obj_id(target), key, val);
         }
 
         // `__proto__` mutation
@@ -1142,10 +1644,54 @@ impl JsEngine {
             let new_proto = val.as_obj_id();
             if let Some(obj) = self.heap.get_obj_mut(oid) {
                 if val.is_null() || new_proto.is_some() {
+                    if !obj.extensible && obj.prototype != new_proto {
+                        return Ok(false);
+                    }
                     obj.prototype = new_proto;
                 }
             }
-            return Ok(());
+            self.heap.bump_proto_epoch();
+            return Ok(true);
+        }
+
+        // Virtual non-writable Function `name`/`length` properties
+        if let Some(obj) = self.heap.get_obj(oid) {
+            if matches!(
+                obj.kind,
+                ObjectKind::NativeFunction { .. } | ObjectKind::Closure { .. }
+            ) && obj.get_own_entry(key, &self.heap.shapes).is_none()
+                && ((key == self.interner.well_known.name
+                    && (obj.fn_deleted_mask & JsObject::FN_DEL_NAME) == 0)
+                    || (key == self.interner.well_known.length
+                        && (obj.fn_deleted_mask & JsObject::FN_DEL_LENGTH) == 0))
+            {
+                return Ok(false);
+            }
+        }
+
+        // TypedArray numeric index writes
+        let ta_target = self.heap.get_obj(oid).and_then(|o| match o.kind {
+            ObjectKind::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } => Some((kind, buffer, byte_offset, length)),
+            _ => None,
+        });
+        if let Some((kind, buffer, byte_offset, length)) = ta_target {
+            if let Ok(idx) = self.interner.resolve(key).parse::<usize>() {
+                if idx < length {
+                    let n = self.to_number(val);
+                    let pos = byte_offset + idx * kind.elem_size();
+                    if let Some(ObjectKind::ArrayBuffer { ref mut data }) =
+                        self.heap.get_obj_mut(buffer).map(|o| &mut o.kind)
+                    {
+                        kind.write_elem(data, pos, n);
+                    }
+                }
+                return Ok(true);
+            }
         }
 
         // Array index & `.length` fast-path
@@ -1159,22 +1705,25 @@ impl JsEngine {
                         return Err(JsError::RangeError("Invalid array length".into()));
                     };
                     elems.resize(new_len, JsValue::UNDEFINED);
-                    return Ok(());
+                    return Ok(true);
                 }
                 let ks = self.interner.resolve(key);
                 if let Ok(idx) = ks.parse::<usize>() {
                     if idx < 1_000_000 {
                         if idx >= elems.len() {
+                            if !obj.extensible {
+                                return Ok(false);
+                            }
                             elems.resize(idx + 1, JsValue::UNDEFINED);
                         }
                         elems[idx] = val;
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
             }
         }
 
-        // Check for setter accessor on own or prototype chain
+        // Check for setter accessor or non-writable data property on own or prototype chain
         let mut cur = Some(oid);
         let mut depth = 0usize;
         while let Some(cur_id) = cur {
@@ -1186,28 +1735,32 @@ impl JsEngine {
                 .heap
                 .get_obj(cur_id)
                 .and_then(|o| o.get_own_entry(key, &self.heap.shapes));
-            if let Some((slot, _)) = entry {
+            if let Some((slot, flags)) = entry {
                 if let SlotValue::Accessor { set, .. } = slot {
                     if let Some(setter) = set {
                         self.call_value(JsValue::from_obj_id(setter), receiver, &[val])?;
+                        return Ok(true);
                     }
-                    return Ok(());
+                    return Ok(false); // Getter-only accessor
+                }
+                if !flags.writable() {
+                    return Ok(false);
                 }
                 if cur_id == oid {
-                    break; // Own data property -> write below
+                    break; // Own writable data property -> write below
                 }
+                break; // Inherited writable data property -> shadow on receiver below
             }
             cur = self.heap.get_obj(cur_id).and_then(|o| o.prototype);
         }
 
-        self.heap.set_obj_property(
+        Ok(self.heap.set_obj_property(
             oid,
             key,
             SlotValue::Data(val),
             PropFlags::DATA_DEFAULT,
             false,
-        );
-        Ok(())
+        ))
     }
 
     pub fn has_property(&mut self, obj_val: JsValue, key: KeyId) -> Result<bool, JsError> {
@@ -1240,15 +1793,33 @@ impl JsEngine {
             }
             depth += 1;
             if let Some(obj) = self.heap.get_obj(cid) {
-                if let ObjectKind::Array(elems) = &obj.kind {
-                    if key == self.interner.well_known.length {
-                        return Ok(true);
-                    }
-                    if let Ok(idx) = self.interner.resolve(key).parse::<usize>() {
-                        if idx < elems.len() {
+                match &obj.kind {
+                    ObjectKind::Array(elems) => {
+                        if key == self.interner.well_known.length {
                             return Ok(true);
                         }
+                        if let Ok(idx) = self.interner.resolve(key).parse::<usize>() {
+                            if idx < elems.len() {
+                                return Ok(true);
+                            }
+                        }
                     }
+                    ObjectKind::TypedArray { length, .. } => {
+                        if let Ok(idx) = self.interner.resolve(key).parse::<usize>() {
+                            if idx < *length {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    ObjectKind::NativeFunction { .. } | ObjectKind::Closure { .. }
+                        if (key == self.interner.well_known.name
+                            && (obj.fn_deleted_mask & JsObject::FN_DEL_NAME) == 0)
+                            || (key == self.interner.well_known.length
+                                && (obj.fn_deleted_mask & JsObject::FN_DEL_LENGTH) == 0) =>
+                    {
+                        return Ok(true);
+                    }
+                    _ => {}
                 }
                 if obj.get_own_entry(key, &self.heap.shapes).is_some() {
                     return Ok(true);
@@ -1280,14 +1851,42 @@ impl JsEngine {
             }
             return self.delete_property(JsValue::from_obj_id(target), key);
         }
+        // Check virtual own properties on Array, TypedArray, Function
+        let has_real_own = self
+            .heap
+            .get_obj(oid)
+            .is_some_and(|o| o.get_own_entry(key, &self.heap.shapes).is_some());
         if let Some(obj) = self.heap.get_obj_mut(oid) {
-            if let ObjectKind::Array(ref mut elems) = obj.kind {
-                if let Ok(idx) = self.interner.resolve(key).parse::<usize>() {
-                    if idx < elems.len() {
-                        elems[idx] = JsValue::UNDEFINED;
+            match &mut obj.kind {
+                ObjectKind::Array(ref mut elems) => {
+                    if key == self.interner.well_known.length {
+                        return Ok(false); // Array.length is non-configurable
+                    }
+                    if let Ok(idx) = self.interner.resolve(key).parse::<usize>() {
+                        if idx < elems.len() {
+                            elems[idx] = JsValue::UNDEFINED;
+                            return Ok(true);
+                        }
+                    }
+                }
+                ObjectKind::TypedArray { length, .. } => {
+                    if let Ok(idx) = self.interner.resolve(key).parse::<usize>() {
+                        if idx < *length {
+                            return Ok(false); // TypedArray indices cannot be deleted
+                        }
+                    }
+                }
+                ObjectKind::NativeFunction { .. } | ObjectKind::Closure { .. } if !has_real_own => {
+                    if key == self.interner.well_known.name {
+                        obj.fn_deleted_mask |= JsObject::FN_DEL_NAME;
+                        return Ok(true);
+                    }
+                    if key == self.interner.well_known.length {
+                        obj.fn_deleted_mask |= JsObject::FN_DEL_LENGTH;
                         return Ok(true);
                     }
                 }
+                _ => {}
             }
         }
         Ok(self.heap.delete_obj_property(oid, key))
@@ -1323,7 +1922,10 @@ impl JsEngine {
             .ok_or_else(|| JsError::TypeError("Value is not a constructor".into()))?;
 
         match kind {
-            ObjectKind::NativeFunction { .. } => {
+            ObjectKind::NativeFunction {
+                is_constructor: true,
+                ..
+            } => {
                 // Native constructors (Array, Map, Set, Promise, Date, RegExp, Error, Proxy, Object, etc.)
                 let proto_k = self.interner.well_known.prototype;
                 let proto_val = self.get_property_on_obj(callee_id, callee, proto_k)?;
@@ -1775,7 +2377,7 @@ impl JsEngine {
         uid
     }
 
-    fn error_to_js_value(&mut self, err: JsError) -> Result<JsValue, JsError> {
+    pub fn error_to_js_value(&mut self, err: JsError) -> Result<JsValue, JsError> {
         match err {
             JsError::Thrown(v) => Ok(v),
             JsError::TypeError(m) => Ok(JsValue::from_obj_id(self.alloc_error("TypeError", &m)?)),
@@ -2013,6 +2615,12 @@ impl JsEngine {
                     .stack
                     .last()
                     .ok_or_else(|| JsError::RuntimeError("SetGlobal underflow".into()))?;
+                if self.is_strict_mode()
+                    && !self.has_property(JsValue::from_obj_id(self.global), key)?
+                {
+                    let name = self.interner.resolve(key).to_owned();
+                    return Err(JsError::ReferenceError(format!("{name} is not defined")));
+                }
                 self.set_property(JsValue::from_obj_id(self.global), key, v)?;
             }
             Op::DefGlobalVar(key) => {
@@ -2112,7 +2720,8 @@ impl JsEngine {
                 self.set_prop_ic(recv, key, val, proto_idx, ic as usize)?;
                 self.push(val)?;
             }
-            Op::DefineDataProp(key) => {
+            Op::DefineDataProp(key) | Op::DefineMethodProp(key) => {
+                let is_method = matches!(op, Op::DefineMethodProp(_));
                 let val = self.pop()?;
                 let target = *self
                     .stack
@@ -2133,10 +2742,19 @@ impl JsEngine {
                             }
                         }
                     }
-                    self.define_own_data(tid, key, val, PropFlags::DATA_DEFAULT);
+                    let flags = if is_method {
+                        PropFlags::DATA_NON_ENUM
+                    } else {
+                        PropFlags::DATA_DEFAULT
+                    };
+                    self.define_own_data(tid, key, val, flags);
                 }
             }
-            Op::DefineAccessorProp { key, is_getter } => {
+            Op::DefineAccessorProp {
+                key,
+                is_getter,
+                enumerable,
+            } => {
                 let fn_val = self.pop()?;
                 let target = *self
                     .stack
@@ -2173,11 +2791,16 @@ impl JsEngine {
                             }
                         }
                     };
+                    let flags = if enumerable {
+                        PropFlags::ACCESSOR_DEFAULT
+                    } else {
+                        PropFlags::from_bits(PropFlags::CONFIGURABLE | PropFlags::ACCESSOR)
+                    };
                     self.heap.set_obj_property(
                         tid,
                         key,
                         SlotValue::Accessor { get, set },
-                        PropFlags::ACCESSOR_DEFAULT,
+                        flags,
                         true,
                     );
                 }
@@ -2195,7 +2818,8 @@ impl JsEngine {
                 self.set_elem_fast(recv, idx_val, val)?;
                 self.push(val)?;
             }
-            Op::DefineComputedProp => {
+            Op::DefineComputedProp | Op::DefineComputedMethodProp => {
+                let is_method = matches!(op, Op::DefineComputedMethodProp);
                 let val = self.pop()?;
                 let key_val = self.pop()?;
                 let target = *self
@@ -2204,12 +2828,94 @@ impl JsEngine {
                     .ok_or_else(|| JsError::RuntimeError("DefineComputedProp underflow".into()))?;
                 let key = self.value_to_key(key_val);
                 if let Some(tid) = target.as_obj_id() {
-                    self.define_own_data(tid, key, val, PropFlags::DATA_DEFAULT);
+                    if let Some(fid) = val.as_obj_id() {
+                        if let Some(fobj) = self.heap.get_obj_mut(fid) {
+                            if let ObjectKind::Closure {
+                                ref mut home_object,
+                                ..
+                            } = fobj.kind
+                            {
+                                if home_object.is_none() {
+                                    *home_object = Some(tid);
+                                }
+                            }
+                        }
+                    }
+                    let flags = if is_method {
+                        PropFlags::DATA_NON_ENUM
+                    } else {
+                        PropFlags::DATA_DEFAULT
+                    };
+                    self.define_own_data(tid, key, val, flags);
+                }
+            }
+            Op::DefineComputedAccessor {
+                is_getter,
+                enumerable,
+            } => {
+                let fn_val = self.pop()?;
+                let key_val = self.pop()?;
+                let target = *self
+                    .stack
+                    .last()
+                    .ok_or_else(|| {
+                        JsError::RuntimeError("DefineComputedAccessor underflow".into())
+                    })?;
+                let key = self.value_to_key(key_val);
+                if let (Some(tid), Some(fid)) = (target.as_obj_id(), fn_val.as_obj_id()) {
+                    if let Some(fobj) = self.heap.get_obj_mut(fid) {
+                        if let ObjectKind::Closure {
+                            ref mut home_object,
+                            ..
+                        } = fobj.kind
+                        {
+                            *home_object = Some(tid);
+                        }
+                    }
+                    let existing = self
+                        .heap
+                        .get_obj(tid)
+                        .and_then(|o| o.get_own_entry(key, &self.heap.shapes))
+                        .map(|(s, _)| s);
+                    let (get, set) = match existing {
+                        Some(SlotValue::Accessor { get, set }) => {
+                            if is_getter {
+                                (Some(fid), set)
+                            } else {
+                                (get, Some(fid))
+                            }
+                        }
+                        _ => {
+                            if is_getter {
+                                (Some(fid), None)
+                            } else {
+                                (None, Some(fid))
+                            }
+                        }
+                    };
+                    let flags = if enumerable {
+                        PropFlags::ACCESSOR_DEFAULT
+                    } else {
+                        PropFlags::from_bits(PropFlags::CONFIGURABLE | PropFlags::ACCESSOR)
+                    };
+                    self.heap.set_obj_property(
+                        tid,
+                        key,
+                        SlotValue::Accessor { get, set },
+                        flags,
+                        true,
+                    );
                 }
             }
             Op::DeleteProp(key) => {
                 let obj = self.pop()?;
                 let ok = self.delete_property(obj, key)?;
+                if !ok && self.is_strict_mode() {
+                    let kname = self.interner.resolve(key).to_owned();
+                    return Err(JsError::TypeError(format!(
+                        "Cannot delete non-configurable property '{kname}'"
+                    )));
+                }
                 self.push(JsValue::from_bool(ok))?;
             }
             Op::DeleteElem => {
@@ -2217,6 +2923,12 @@ impl JsEngine {
                 let obj = self.pop()?;
                 let key = self.value_to_key(key_val);
                 let ok = self.delete_property(obj, key)?;
+                if !ok && self.is_strict_mode() {
+                    let kname = self.interner.resolve(key).to_owned();
+                    return Err(JsError::TypeError(format!(
+                        "Cannot delete non-configurable property '{kname}'"
+                    )));
+                }
                 self.push(JsValue::from_bool(ok))?;
             }
             Op::GetSuperProp(key) => {
@@ -2244,7 +2956,15 @@ impl JsEngine {
                 let val = self.pop()?;
                 let mut seen = AHashSet::new();
                 let mut keys_out = Vec::new();
-                if let Some(oid) = val.as_obj_id() {
+                if val.is_string() {
+                    let slen = self.resolve_str(val).chars().count();
+                    for i in 0..slen {
+                        let k = self.interner.intern(&i.to_string());
+                        if seen.insert(k) {
+                            keys_out.push(JsValue::from_key_id(k));
+                        }
+                    }
+                } else if let Some(oid) = val.as_obj_id() {
                     let mut cur = Some(oid);
                     let mut depth = 0usize;
                     while let Some(cid) = cur {
@@ -2256,6 +2976,7 @@ impl JsEngine {
                             Some(o) => {
                                 let al = match &o.kind {
                                     ObjectKind::Array(v) => v.len(),
+                                    ObjectKind::TypedArray { length, .. } => *length,
                                     _ => 0,
                                 };
                                 (al, o.own_keys(&self.heap.shapes, true), o.prototype)
@@ -2269,7 +2990,7 @@ impl JsEngine {
                             }
                         }
                         for k in own_ks {
-                            if seen.insert(k) {
+                            if !self.interner.resolve(k).starts_with("@@") && seen.insert(k) {
                                 keys_out.push(JsValue::from_key_id(k));
                             }
                         }
@@ -2807,6 +3528,71 @@ impl JsEngine {
                     return Err(JsError::Thrown(exc));
                 }
             }
+            Op::DynamicImport => {
+                let spec_val = self.pop()?;
+                let spec = self.value_to_string(spec_val);
+                let promise = self.dynamic_import(&spec)?;
+                self.push(promise)?;
+            }
+            Op::ImportMeta => {
+                let meta = self.alloc_ordinary_object()?;
+                let url_k = self.interner.intern("url");
+                let url_str = self.current_module_url.clone().unwrap_or_default();
+                let url_val = self.alloc_string_val(url_str)?;
+                self.define_own_data(meta, url_k, url_val, PropFlags::DATA_DEFAULT);
+                self.push(JsValue::from_obj_id(meta))?;
+            }
+            Op::ExportLiveBinding(key) => {
+                let getter_val = self.pop()?;
+                let exports_val = self.pop()?;
+                if let (Some(exp_id), Some(get_id)) =
+                    (exports_val.as_obj_id(), getter_val.as_obj_id())
+                {
+                    self.heap.set_obj_property(
+                        exp_id,
+                        key,
+                        SlotValue::Accessor {
+                            get: Some(get_id),
+                            set: None,
+                        },
+                        PropFlags::ACCESSOR_DEFAULT,
+                        true,
+                    );
+                }
+            }
+            Op::ExportStar => {
+                let dep_val = self.pop()?;
+                let exports_val = self.pop()?;
+                if let (Some(exp_id), Some(dep_id)) =
+                    (exports_val.as_obj_id(), dep_val.as_obj_id())
+                {
+                    let def_k = self.interner.well_known.default;
+                    let entries: Vec<(KeyId, SlotValue, PropFlags)> = self
+                        .heap
+                        .get_obj(dep_id)
+                        .map(|obj| {
+                            obj.own_keys(&self.heap.shapes, true)
+                                .into_iter()
+                                .filter(|&k| k != def_k)
+                                .filter_map(|k| {
+                                    obj.get_own_entry(k, &self.heap.shapes)
+                                        .map(|(slot, flags)| (k, slot, flags))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (k, slot, flags) in entries {
+                        let already_defined = self
+                            .heap
+                            .get_obj(exp_id)
+                            .and_then(|o| o.get_own_entry(k, &self.heap.shapes))
+                            .is_some();
+                        if !already_defined {
+                            self.heap.set_obj_property(exp_id, k, slot, flags, true);
+                        }
+                    }
+                }
+            }
         }
         Ok(None)
     }
@@ -2904,12 +3690,19 @@ impl JsEngine {
         ic_idx: usize,
     ) -> Result<JsValue, JsError> {
         if let Some(oid) = recv.as_obj_id() {
-            // Inline fast path for hot `arr.length` reads (avoids generic dispatch & false IC misses).
+            // Inline fast path for hot `arr.length` / `typedArr.length` reads.
             if key == self.interner.well_known.length {
                 if let Some(obj) = self.heap.get_obj(oid) {
-                    if let ObjectKind::Array(elems) = &obj.kind {
-                        self.ic_hits += 1;
-                        return Ok(JsValue::from_usize(elems.len()));
+                    match &obj.kind {
+                        ObjectKind::Array(elems) => {
+                            self.ic_hits += 1;
+                            return Ok(JsValue::from_usize(elems.len()));
+                        }
+                        ObjectKind::TypedArray { length, .. } => {
+                            self.ic_hits += 1;
+                            return Ok(JsValue::from_usize(*length));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -3086,14 +3879,41 @@ impl JsEngine {
         self.set_property(recv, key, val)
     }
 
+    /// Read element `idx` from any JS array, TypedArray, string, or object.
+    #[inline]
+    pub fn get_index(&mut self, recv: JsValue, idx: usize) -> Result<JsValue, JsError> {
+        self.get_elem_fast(recv, JsValue::from_usize(idx))
+    }
+
     #[inline]
     fn get_elem_fast(&mut self, recv: JsValue, idx_val: JsValue) -> Result<JsValue, JsError> {
-        // O(1) direct integer indexing on Arrays without string allocation!
+        // O(1) direct integer indexing on Arrays and TypedArrays without string allocation!
         if let (Some(oid), Some(idx)) = (recv.as_obj_id(), idx_val.as_i32()) {
             if idx >= 0 {
                 if let Some(obj) = self.heap.get_obj(oid) {
-                    if let ObjectKind::Array(elems) = &obj.kind {
-                        return Ok(elems.get(idx as usize).copied().unwrap_or(JsValue::UNDEFINED));
+                    match &obj.kind {
+                        ObjectKind::Array(elems) => {
+                            return Ok(elems.get(idx as usize).copied().unwrap_or(JsValue::UNDEFINED));
+                        }
+                        ObjectKind::TypedArray {
+                            kind,
+                            buffer,
+                            byte_offset,
+                            length,
+                        } => {
+                            let u = idx as usize;
+                            if u >= *length {
+                                return Ok(JsValue::UNDEFINED);
+                            }
+                            let pos = *byte_offset + u * kind.elem_size();
+                            if let Some(ObjectKind::ArrayBuffer { data }) =
+                                self.heap.get_obj(*buffer).map(|o| &o.kind)
+                            {
+                                return Ok(kind.read_elem(data, pos).unwrap_or(JsValue::UNDEFINED));
+                            }
+                            return Ok(JsValue::UNDEFINED);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -3122,6 +3942,28 @@ impl JsEngine {
     ) -> Result<(), JsError> {
         if let (Some(oid), Some(idx)) = (recv.as_obj_id(), idx_val.as_i32()) {
             if idx >= 0 && (idx as usize) < 1_000_000 {
+                let ta_target = self.heap.get_obj(oid).and_then(|o| match o.kind {
+                    ObjectKind::TypedArray {
+                        kind,
+                        buffer,
+                        byte_offset,
+                        length,
+                    } => Some((kind, buffer, byte_offset, length)),
+                    _ => None,
+                });
+                if let Some((kind, buffer, byte_offset, length)) = ta_target {
+                    let u = idx as usize;
+                    if u < length {
+                        let n = self.to_number(val);
+                        let pos = byte_offset + u * kind.elem_size();
+                        if let Some(ObjectKind::ArrayBuffer { ref mut data }) =
+                            self.heap.get_obj_mut(buffer).map(|o| &mut o.kind)
+                        {
+                            kind.write_elem(data, pos, n);
+                        }
+                    }
+                    return Ok(());
+                }
                 if let Some(obj) = self.heap.get_obj_mut(oid) {
                     if let ObjectKind::Array(ref mut elems) = obj.kind {
                         let u = idx as usize;
@@ -3210,20 +4052,82 @@ impl JsEngine {
         Ok(false)
     }
 
+    /// Construct a real ES2024 Iterator inheriting from `%IteratorPrototype%` (with `.next()` and
+    /// `[Symbol.iterator]() { return this; }`), incurring zero per-iterator closure allocation.
+    pub fn make_builtin_iterator(&mut self, items: Vec<JsValue>) -> Result<JsValue, JsError> {
+        let items_arr = self.alloc_array(items)?;
+        let iter_obj = self.alloc_object(JsObject::new(
+            Some(self.iterator_proto),
+            ObjectKind::Ordinary,
+        ))?;
+        let items_k = self.interner.intern("__iter_items");
+        let idx_k = self.interner.intern("__iter_idx");
+        self.define_own_data(iter_obj, items_k, items_arr, PropFlags::DATA_NON_ENUM);
+        self.define_own_data(
+            iter_obj,
+            idx_k,
+            JsValue::from_i32(0),
+            PropFlags::DATA_NON_ENUM,
+        );
+        Ok(JsValue::from_obj_id(iter_obj))
+    }
+
+    /// Advance an internal `%IteratorPrototype%`-backed iterator by one step.
+    pub fn advance_builtin_iterator(&mut self, iter: JsValue) -> Result<(JsValue, bool), JsError> {
+        let Some(oid) = iter.as_obj_id() else {
+            return Err(JsError::TypeError("Invalid iterator".into()));
+        };
+        let items_k = self.interner.intern("__iter_items");
+        let idx_k = self.interner.intern("__iter_idx");
+        let fast = self.heap.get_obj(oid).and_then(|o| {
+            let items = o.get_own_entry(items_k, &self.heap.shapes)?.0.as_data();
+            let idx = o.get_own_entry(idx_k, &self.heap.shapes)?.0.as_data().as_i32()?;
+            Some((items, idx))
+        });
+        let Some((items_val, idx)) = fast else {
+            return Err(JsError::TypeError(
+                "Iterator.prototype.next called on incompatible receiver".into(),
+            ));
+        };
+        let elem = items_val
+            .as_obj_id()
+            .and_then(|aid| self.heap.get_obj(aid))
+            .and_then(|o| match &o.kind {
+                ObjectKind::Array(v) => v.get(idx as usize).copied(),
+                _ => None,
+            });
+        if let Some(v) = elem {
+            self.define_own_data(
+                oid,
+                idx_k,
+                JsValue::from_i32(idx + 1),
+                PropFlags::DATA_NON_ENUM,
+            );
+            Ok((v, false))
+        } else {
+            Ok((JsValue::UNDEFINED, true))
+        }
+    }
+
     pub fn create_iterator(&mut self, iterable: JsValue) -> Result<JsValue, JsError> {
         if iterable.is_nullish() {
             return Err(JsError::TypeError("Value is not iterable".into()));
         }
-        // Check custom `[Symbol.iterator]()` protocol first on objects
+        // Check `[Symbol.iterator]()` protocol on objects and boxed strings
+        let sym_k = self.interner.well_known.symbol_iterator;
         if let Some(oid) = iterable.as_obj_id() {
-            let sym_k = self.interner.well_known.symbol_iterator;
             let iter_fn = self.get_property_on_obj(oid, iterable, sym_k)?;
+            if self.is_callable(iter_fn) {
+                return self.call_value(iter_fn, iterable, &[]);
+            }
+        } else if iterable.is_string() {
+            let iter_fn = self.get_property_on_obj(self.string_proto, iterable, sym_k)?;
             if self.is_callable(iter_fn) {
                 return self.call_value(iter_fn, iterable, &[]);
             }
         }
 
-        // Fast built-in iterators for Array, String, Set, Map
+        // Fallback built-in iterators if `[Symbol.iterator]` was deleted
         let items = if iterable.is_string() {
             let chars: Vec<char> = self.resolve_str(iterable).chars().collect();
             let mut out = Vec::with_capacity(chars.len());
@@ -3234,6 +4138,18 @@ impl JsEngine {
         } else if let Some(oid) = iterable.as_obj_id() {
             match self.heap.get_obj(oid).map(|o| o.kind.clone()) {
                 Some(ObjectKind::Array(elems)) => elems,
+                Some(ObjectKind::TypedArray {
+                    kind,
+                    buffer,
+                    byte_offset,
+                    length,
+                }) => crate::builtins::typed_array::read_all_ta_elements(
+                    self,
+                    kind,
+                    buffer,
+                    byte_offset,
+                    length,
+                ),
                 Some(ObjectKind::Set { entries }) => entries,
                 Some(ObjectKind::Map { entries }) => {
                     let mut pairs = Vec::with_capacity(entries.len());
@@ -3248,45 +4164,22 @@ impl JsEngine {
             return Err(JsError::TypeError("Value is not iterable".into()));
         };
 
-        let items_arr = self.alloc_array(items)?;
-        let iter_obj = self.alloc_ordinary_object()?;
-        let items_k = self.interner.intern("__iter_items");
-        let idx_k = self.interner.intern("__iter_idx");
-        self.define_own_data(iter_obj, items_k, items_arr, PropFlags::DATA_NON_ENUM);
-        self.define_own_data(iter_obj, idx_k, JsValue::from_i32(0), PropFlags::DATA_NON_ENUM);
-        Ok(JsValue::from_obj_id(iter_obj))
+        self.make_builtin_iterator(items)
     }
 
     pub fn advance_iterator(&mut self, iter: JsValue) -> Result<(JsValue, bool), JsError> {
         let Some(oid) = iter.as_obj_id() else {
             return Err(JsError::TypeError("Invalid iterator".into()));
         };
-        // Fast path for internal array/string/set/map iterator
+        // Fast path for internal `%IteratorPrototype%` iterator (skip allocating `{value, done}` object)
         let items_k = self.interner.intern("__iter_items");
         let idx_k = self.interner.intern("__iter_idx");
-        let fast = self.heap.get_obj(oid).and_then(|o| {
-            let items = o.get_own_entry(items_k, &self.heap.shapes)?.0.as_data();
-            let idx = o.get_own_entry(idx_k, &self.heap.shapes)?.0.as_data().as_i32()?;
-            Some((items, idx))
+        let is_fast = self.heap.get_obj(oid).is_some_and(|o| {
+            o.get_own_entry(items_k, &self.heap.shapes).is_some()
+                && o.get_own_entry(idx_k, &self.heap.shapes).is_some()
         });
-        if let Some((items_val, idx)) = fast {
-            let elem = items_val
-                .as_obj_id()
-                .and_then(|aid| self.heap.get_obj(aid))
-                .and_then(|o| match &o.kind {
-                    ObjectKind::Array(v) => v.get(idx as usize).copied(),
-                    _ => None,
-                });
-            if let Some(v) = elem {
-                self.define_own_data(
-                    oid,
-                    idx_k,
-                    JsValue::from_i32(idx + 1),
-                    PropFlags::DATA_NON_ENUM,
-                );
-                return Ok((v, false));
-            }
-            return Ok((JsValue::UNDEFINED, true));
+        if is_fast {
+            return self.advance_builtin_iterator(iter);
         }
 
         // Generic JS iterator protocol `{ next() { return { value, done }; } }`
@@ -3308,8 +4201,23 @@ impl JsEngine {
     pub fn collect_iterable(&mut self, iterable: JsValue) -> Result<Vec<JsValue>, JsError> {
         if let Some(oid) = iterable.as_obj_id() {
             if let Some(obj) = self.heap.get_obj(oid) {
-                if let ObjectKind::Array(ref elems) = obj.kind {
-                    return Ok(elems.clone());
+                match &obj.kind {
+                    ObjectKind::Array(elems) => return Ok(elems.clone()),
+                    ObjectKind::TypedArray {
+                        kind,
+                        buffer,
+                        byte_offset,
+                        length,
+                    } => {
+                        return Ok(crate::builtins::typed_array::read_all_ta_elements(
+                            self,
+                            *kind,
+                            *buffer,
+                            *byte_offset,
+                            *length,
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }

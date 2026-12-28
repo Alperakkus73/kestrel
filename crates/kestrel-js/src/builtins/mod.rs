@@ -7,6 +7,7 @@ pub mod math_number;
 pub mod object;
 pub mod regexp;
 pub mod string;
+pub mod typed_array;
 
 use crate::vm::JsEngine;
 
@@ -17,4 +18,5 @@ pub fn install_builtins(engine: &mut JsEngine) {
     string::install(engine).expect("install String");
     math_number::install(engine).expect("install Math/Number/Boolean/globals");
     collections::install(engine).expect("install Map/Set/Promise/Date/RegExp/Error/JSON/console");
+    typed_array::install(engine).expect("install ArrayBuffer/TypedArray/DataView/TextEncoder");
 }

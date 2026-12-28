@@ -18,23 +18,27 @@ use url::Url;
 
 use crate::css::parse_inline_declarations;
 use crate::dom::{ArenaDom, NodeId};
-use crate::js::{ConsoleLevel, ConsoleMessage, JsConfig, JsExecReport};
+use crate::js::{ConsoleLevel, ConsoleMessage, JsConfig, JsExecReport, ScriptUnit};
+use crate::web_apis::{
+    self, DomMutationEvent, WebApiState,
+};
 
-const WINDOW_EVENT_KEY: u32 = u32::MAX;
-const HOST_KIND_ELEMENT: u32 = 1;
+pub(crate) const WINDOW_EVENT_KEY: u32 = u32::MAX;
+pub(crate) const HOST_KIND_ELEMENT: u32 = 1;
 const HOST_KIND_CLASSLIST: u32 = 2;
 
-struct KestrelDomHost {
-    dom: Option<ArenaDom>,
-    dom_mutated: bool,
-    console_logs: Vec<ConsoleMessage>,
-    local_storage: AHashMap<String, String>,
-    viewport: Viewport,
-    default_prevented: bool,
-    propagation_stopped: bool,
-    listeners: HashMap<(u32, String), Vec<ObjId>>,
-    element_proto: ObjId,
-    classlist_proto: ObjId,
+pub(crate) struct KestrelDomHost {
+    pub(crate) dom: Option<ArenaDom>,
+    pub(crate) dom_mutated: bool,
+    pub(crate) console_logs: Vec<ConsoleMessage>,
+    pub(crate) local_storage: AHashMap<String, String>,
+    pub(crate) viewport: Viewport,
+    pub(crate) default_prevented: bool,
+    pub(crate) propagation_stopped: bool,
+    pub(crate) listeners: HashMap<(u32, String), Vec<ObjId>>,
+    pub(crate) element_proto: ObjId,
+    pub(crate) classlist_proto: ObjId,
+    pub(crate) web: WebApiState,
 }
 
 /// Naturally `Send`, zero-worker-thread per-page JS runtime backed by `kestrel-js`.
@@ -61,10 +65,22 @@ impl KestrelJsRuntime {
         };
         let mut engine = JsEngine::with_limits(limits);
 
+        if let Some(ref loader) = config.module_loader {
+            engine.set_module_loader(web_apis::wrap_arc_module_loader(std::sync::Arc::clone(
+                loader,
+            )));
+        } else if let Some(ref fh) = config.fetch_handler {
+            engine.set_module_loader(web_apis::wrap_fetch_module_loader(std::sync::Arc::clone(
+                fh,
+            )));
+        }
+
         let element_proto = build_element_prototype(&mut engine).expect("element_proto");
         let classlist_proto = build_classlist_prototype(&mut engine).expect("classlist_proto");
         engine.add_gc_root(element_proto);
         engine.add_gc_root(classlist_proto);
+
+        let web = WebApiState::new(&mut engine, url, &config).expect("web api prototypes");
 
         engine.set_host_data(KestrelDomHost {
             dom: None,
@@ -77,6 +93,7 @@ impl KestrelJsRuntime {
             listeners: HashMap::new(),
             element_proto,
             classlist_proto,
+            web,
         });
 
         install_web_globals(&mut engine, url, viewport, &config.user_agent)
@@ -87,6 +104,10 @@ impl KestrelJsRuntime {
 
     pub fn estimated_memory_bytes(&self) -> usize {
         self.engine.estimated_memory_bytes()
+    }
+
+    pub fn register_module(&mut self, specifier: impl Into<String>, source: impl Into<String>) {
+        self.engine.register_module(specifier, source);
     }
 
     pub fn set_viewport(&mut self, viewport: Viewport) {
@@ -102,33 +123,71 @@ impl KestrelJsRuntime {
     }
 
     pub fn eval_scripts(&mut self, dom: &mut ArenaDom, scripts: &[&str]) -> JsExecReport {
+        let units: Vec<ScriptUnit> = scripts
+            .iter()
+            .map(|s| ScriptUnit::Classic((*s).to_owned()))
+            .collect();
+        self.eval_script_units(dom, &units)
+    }
+
+    pub fn eval_script_units(&mut self, dom: &mut ArenaDom, units: &[ScriptUnit]) -> JsExecReport {
         let start = Instant::now();
         let taken = std::mem::take(dom);
-        if let Some(host) = self.engine.host_data_mut::<KestrelDomHost>() {
-            host.dom = Some(taken);
-            host.dom_mutated = false;
-            host.console_logs.clear();
-        }
+        let (max_ticks, window_ms, start_virtual_ms) =
+            if let Some(host) = self.engine.host_data_mut::<KestrelDomHost>() {
+                host.dom = Some(taken);
+                host.dom_mutated = false;
+                host.console_logs.clear();
+                (
+                    host.web.max_event_loop_ticks,
+                    host.web.max_virtual_clock_ms as f64,
+                    host.web.virtual_now_ms,
+                )
+            } else {
+                (256, 5_000.0, 0.0)
+            };
 
         let mut errors = Vec::new();
         let mut last_value = String::new();
 
-        for code in scripts {
-            if code.trim().is_empty() {
-                continue;
-            }
-            match self.engine.eval(code) {
-                Ok(val) => {
-                    last_value = self.engine.value_to_string(val);
+        for unit in units {
+            match unit {
+                ScriptUnit::Classic(code) => {
+                    if code.trim().is_empty() {
+                        continue;
+                    }
+                    match self.engine.eval(code) {
+                        Ok(val) => {
+                            last_value = self.engine.value_to_string(val);
+                        }
+                        Err(err) => {
+                            errors.push(self.engine.format_error(&err));
+                        }
+                    }
                 }
-                Err(err) => {
-                    errors.push(self.engine.format_error(&err));
+                ScriptUnit::Module { specifier, source } => {
+                    if source.trim().is_empty() {
+                        continue;
+                    }
+                    match self.engine.eval_module(specifier, source) {
+                        Ok(_) => {
+                            last_value = "undefined".to_owned();
+                        }
+                        Err(err) => {
+                            errors.push(self.engine.format_error(&err));
+                        }
+                    }
                 }
             }
         }
 
         errors.extend(dispatch_lifecycle_event(&mut self.engine, "DOMContentLoaded"));
         errors.extend(dispatch_lifecycle_event(&mut self.engine, "load"));
+        errors.extend(web_apis::drain_event_loop(
+            &mut self.engine,
+            start_virtual_ms + window_ms,
+            max_ticks,
+        ));
 
         let (updated_dom, console_logs, dom_mutated, local_storage) = {
             let host = self
@@ -157,6 +216,54 @@ impl KestrelJsRuntime {
         }
     }
 
+    pub fn tick_event_loop(&mut self, dom: &mut ArenaDom, advance_ms: u64) -> JsExecReport {
+        let start = Instant::now();
+        let taken = std::mem::take(dom);
+        let (target_ms, max_ticks) =
+            if let Some(host) = self.engine.host_data_mut::<KestrelDomHost>() {
+                host.dom = Some(taken);
+                host.dom_mutated = false;
+                host.console_logs.clear();
+                let target = host.web.virtual_now_ms + advance_ms as f64;
+                (target, host.web.max_event_loop_ticks)
+            } else {
+                (advance_ms as f64, 256)
+            };
+
+        let errors = web_apis::drain_event_loop(&mut self.engine, target_ms, max_ticks);
+        if let Some(host) = self.engine.host_data_mut::<KestrelDomHost>() {
+            if host.web.virtual_now_ms < target_ms {
+                host.web.virtual_now_ms = target_ms;
+            }
+        }
+
+        let (updated_dom, console_logs, dom_mutated, local_storage) = {
+            let host = self
+                .engine
+                .host_data_mut::<KestrelDomHost>()
+                .expect("KestrelDomHost attached");
+            (
+                host.dom.take(),
+                std::mem::take(&mut host.console_logs),
+                host.dom_mutated,
+                host.local_storage.clone(),
+            )
+        };
+        if let Some(d) = updated_dom {
+            *dom = d;
+        }
+        JsExecReport {
+            console_logs,
+            errors,
+            dom_mutated,
+            handled: false,
+            default_prevented: false,
+            last_value: String::new(),
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            local_storage,
+        }
+    }
+
     pub fn eval(&mut self, dom: &mut ArenaDom, script: &str) -> KestrelResult<JsExecReport> {
         let report = self.eval_scripts(dom, &[script]);
         if let Some(first_err) = report.errors.first() {
@@ -169,15 +276,23 @@ impl KestrelJsRuntime {
     pub fn dispatch_click(&mut self, dom: &mut ArenaDom, target: NodeId) -> JsExecReport {
         let start = Instant::now();
         let taken = std::mem::take(dom);
-        if let Some(host) = self.engine.host_data_mut::<KestrelDomHost>() {
-            host.dom = Some(taken);
-            host.dom_mutated = false;
-            host.console_logs.clear();
-            host.default_prevented = false;
-            host.propagation_stopped = false;
-        }
+        let (max_ticks, target_ms) =
+            if let Some(host) = self.engine.host_data_mut::<KestrelDomHost>() {
+                host.dom = Some(taken);
+                host.dom_mutated = false;
+                host.console_logs.clear();
+                host.default_prevented = false;
+                host.propagation_stopped = false;
+                (
+                    host.web.max_event_loop_ticks,
+                    host.web.virtual_now_ms + host.web.max_virtual_clock_ms as f64,
+                )
+            } else {
+                (256, 5_000.0)
+            };
 
-        let (handled, errors) = dispatch_click_inner(&mut self.engine, target);
+        let (handled, mut errors) = dispatch_click_inner(&mut self.engine, target);
+        errors.extend(web_apis::drain_event_loop(&mut self.engine, target_ms, max_ticks));
 
         let (updated_dom, console_logs, dom_mutated, default_prevented, local_storage) = {
             let host = self
@@ -212,7 +327,7 @@ impl KestrelJsRuntime {
 // Host Data & DOM Access Helpers
 // ============================================================================
 
-fn with_host<R>(
+pub(crate) fn with_host<R>(
     engine: &JsEngine,
     f: impl FnOnce(&KestrelDomHost) -> Result<R, JsError>,
 ) -> Result<R, JsError> {
@@ -222,7 +337,7 @@ fn with_host<R>(
     f(host)
 }
 
-fn with_host_mut<R>(
+pub(crate) fn with_host_mut<R>(
     engine: &mut JsEngine,
     f: impl FnOnce(&mut KestrelDomHost) -> Result<R, JsError>,
 ) -> Result<R, JsError> {
@@ -232,7 +347,7 @@ fn with_host_mut<R>(
     f(host)
 }
 
-fn with_dom<R>(engine: &JsEngine, f: impl FnOnce(&ArenaDom) -> R) -> Result<R, JsError> {
+pub(crate) fn with_dom<R>(engine: &JsEngine, f: impl FnOnce(&ArenaDom) -> R) -> Result<R, JsError> {
     with_host(engine, |h| {
         let dom = h
             .dom
@@ -242,7 +357,7 @@ fn with_dom<R>(engine: &JsEngine, f: impl FnOnce(&ArenaDom) -> R) -> Result<R, J
     })
 }
 
-fn with_dom_mut<R>(
+pub(crate) fn with_dom_mut<R>(
     engine: &mut JsEngine,
     mark_mutated: bool,
     f: impl FnOnce(&mut ArenaDom) -> R,
@@ -260,7 +375,11 @@ fn with_dom_mut<R>(
     })
 }
 
-fn extract_node_id(engine: &JsEngine, val: JsValue, expected_kind: u32) -> Result<NodeId, JsError> {
+pub(crate) fn extract_node_id(
+    engine: &JsEngine,
+    val: JsValue,
+    expected_kind: u32,
+) -> Result<NodeId, JsError> {
     let oid = val
         .as_obj_id()
         .ok_or_else(|| JsError::TypeError("Expected a Kestrel DOM object".into()))?;
@@ -277,7 +396,7 @@ fn extract_node_id(engine: &JsEngine, val: JsValue, expected_kind: u32) -> Resul
     }
 }
 
-fn make_element_object(engine: &mut JsEngine, node_id: NodeId) -> Result<JsValue, JsError> {
+pub(crate) fn make_element_object(engine: &mut JsEngine, node_id: NodeId) -> Result<JsValue, JsError> {
     let proto = with_host(engine, |h| Ok(h.element_proto))?;
     let oid = engine.alloc_host_object(node_id.0 as u64, HOST_KIND_ELEMENT, Some(proto))?;
     Ok(JsValue::from_obj_id(oid))
@@ -289,13 +408,13 @@ fn make_classlist_object(engine: &mut JsEngine, node_id: NodeId) -> Result<JsVal
     Ok(JsValue::from_obj_id(oid))
 }
 
-fn arg_str(engine: &JsEngine, args: &[JsValue], idx: usize) -> String {
+pub(crate) fn arg_str(engine: &JsEngine, args: &[JsValue], idx: usize) -> String {
     args.get(idx)
         .map(|&v| engine.value_to_string(v))
         .unwrap_or_else(|| "undefined".to_owned())
 }
 
-fn add_listener(engine: &mut JsEngine, key: u32, event_type: &str, cb: ObjId) {
+pub(crate) fn add_listener(engine: &mut JsEngine, key: u32, event_type: &str, cb: ObjId) {
     engine.add_gc_root(cb);
     if let Some(host) = engine.host_data_mut::<KestrelDomHost>() {
         host.listeners
@@ -305,7 +424,15 @@ fn add_listener(engine: &mut JsEngine, key: u32, event_type: &str, cb: ObjId) {
     }
 }
 
-fn get_listeners(engine: &JsEngine, key: u32, event_type: &str) -> Vec<ObjId> {
+pub(crate) fn remove_listener(engine: &mut JsEngine, key: u32, event_type: &str, cb: ObjId) {
+    if let Some(host) = engine.host_data_mut::<KestrelDomHost>() {
+        if let Some(list) = host.listeners.get_mut(&(key, event_type.to_ascii_lowercase())) {
+            list.retain(|&existing| existing != cb);
+        }
+    }
+}
+
+pub(crate) fn get_listeners(engine: &JsEngine, key: u32, event_type: &str) -> Vec<ObjId> {
     engine
         .host_data::<KestrelDomHost>()
         .and_then(|h| h.listeners.get(&(key, event_type.to_ascii_lowercase())))
@@ -512,6 +639,13 @@ fn build_element_prototype(engine: &mut JsEngine) -> Result<ObjId, JsError> {
     engine.define_method(proto, "querySelector", 1, el_query_selector)?;
     engine.define_method(proto, "querySelectorAll", 1, el_query_selector_all)?;
     engine.define_method(proto, "addEventListener", 2, el_add_event_listener)?;
+    engine.define_method(
+        proto,
+        "removeEventListener",
+        2,
+        web_apis::native_el_remove_event_listener,
+    )?;
+    engine.define_method(proto, "dispatchEvent", 1, web_apis::native_el_dispatch_event)?;
     engine.define_method(proto, "click", 0, el_click)?;
 
     Ok(proto)
@@ -619,6 +753,13 @@ fn install_web_globals(
     engine.define_method(doc, "createElement", 1, doc_create_element)?;
     engine.define_method(doc, "createTextNode", 1, doc_create_text_node)?;
     engine.define_method(doc, "addEventListener", 2, doc_add_event_listener)?;
+    engine.define_method(
+        doc,
+        "removeEventListener",
+        2,
+        web_apis::native_doc_remove_event_listener,
+    )?;
+    engine.define_method(doc, "dispatchEvent", 1, web_apis::native_doc_dispatch_event)?;
     engine.set_global("document", JsValue::from_obj_id(doc));
 
     // 4. `navigator`
@@ -722,7 +863,7 @@ fn install_web_globals(
     })?;
     engine.set_global("localStorage", JsValue::from_obj_id(storage));
 
-    // 7. `window` / `self` / viewport / timers
+    // 7. `window` / `self` / viewport / events
     engine.set_global("innerWidth", JsValue::from_i32(viewport.width as i32));
     engine.set_global("innerHeight", JsValue::from_i32(viewport.height as i32));
     engine.set_global("devicePixelRatio", JsValue::from_f64(viewport.dpr as f64));
@@ -735,11 +876,24 @@ fn install_web_globals(
         Ok(JsValue::UNDEFINED)
     })?;
     engine.set_global("addEventListener", JsValue::from_obj_id(win_add_ev));
+    let win_rem_ev = engine.register_static_fn(
+        "removeEventListener",
+        2,
+        0,
+        web_apis::native_win_remove_event_listener,
+    )?;
+    engine.set_global("removeEventListener", JsValue::from_obj_id(win_rem_ev));
+    let win_disp_ev = engine.register_static_fn(
+        "dispatchEvent",
+        1,
+        0,
+        web_apis::native_win_dispatch_event,
+    )?;
+    engine.set_global("dispatchEvent", JsValue::from_obj_id(win_disp_ev));
 
-    let set_to = engine.register_static_fn("setTimeout", 2, 0, |_, _, _, _| Ok(JsValue::from_i32(1)))?;
-    let clr_to = engine.register_static_fn("clearTimeout", 1, 0, |_, _, _, _| Ok(JsValue::UNDEFINED))?;
-    engine.set_global("setTimeout", JsValue::from_obj_id(set_to));
-    engine.set_global("clearTimeout", JsValue::from_obj_id(clr_to));
+    // 8. Modern Web APIs (`URL`, `URLSearchParams`, real timers/rAF, `fetch`/`Headers`/`Response`,
+    //    `AbortController`, `Event`/`CustomEvent`, `MutationObserver`, `atob`/`btoa`, `structuredClone`)
+    web_apis::install_web_apis(engine)?;
 
     let g = engine.global;
     engine.set_global("window", JsValue::from_obj_id(g));
@@ -902,7 +1056,19 @@ fn el_set_id(
 ) -> Result<JsValue, JsError> {
     let nid = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
     let val = arg_str(eng, args, 0);
-    with_dom_mut(eng, true, |dom| dom.set_attribute(nid, "id", &val))?;
+    let old = with_dom_mut(eng, true, |dom| {
+        let prev = dom.get_attribute(nid, "id").map(ToOwned::to_owned);
+        dom.set_attribute(nid, "id", &val);
+        prev
+    })?;
+    web_apis::notify_dom_mutation(
+        eng,
+        nid,
+        DomMutationEvent::Attribute {
+            name: "id".to_owned(),
+            old_value: old,
+        },
+    );
     Ok(JsValue::UNDEFINED)
 }
 
@@ -927,7 +1093,19 @@ fn el_set_class_name(
 ) -> Result<JsValue, JsError> {
     let nid = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
     let val = arg_str(eng, args, 0);
-    with_dom_mut(eng, true, |dom| dom.set_attribute(nid, "class", &val))?;
+    let old = with_dom_mut(eng, true, |dom| {
+        let prev = dom.get_attribute(nid, "class").map(ToOwned::to_owned);
+        dom.set_attribute(nid, "class", &val);
+        prev
+    })?;
+    web_apis::notify_dom_mutation(
+        eng,
+        nid,
+        DomMutationEvent::Attribute {
+            name: "class".to_owned(),
+            old_value: old,
+        },
+    );
     Ok(JsValue::UNDEFINED)
 }
 
@@ -950,7 +1128,13 @@ fn el_set_text_content(
 ) -> Result<JsValue, JsError> {
     let nid = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
     let text = arg_str(eng, args, 0);
-    with_dom_mut(eng, true, |dom| dom.set_text_content(nid, &text))?;
+    let (removed, added) = with_dom_mut(eng, true, |dom| {
+        let old_kids: Vec<NodeId> = dom.children(nid).collect();
+        dom.set_text_content(nid, &text);
+        let new_kids: Vec<NodeId> = dom.children(nid).collect();
+        (old_kids, new_kids)
+    })?;
+    web_apis::notify_dom_mutation(eng, nid, DomMutationEvent::ChildList { added, removed });
     Ok(JsValue::UNDEFINED)
 }
 
@@ -973,7 +1157,13 @@ fn el_set_inner_html(
 ) -> Result<JsValue, JsError> {
     let nid = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
     let html = arg_str(eng, args, 0);
-    with_dom_mut(eng, true, |dom| dom.set_inner_html(nid, &html))?;
+    let (removed, added) = with_dom_mut(eng, true, |dom| {
+        let old_kids: Vec<NodeId> = dom.children(nid).collect();
+        dom.set_inner_html(nid, &html);
+        let new_kids: Vec<NodeId> = dom.children(nid).collect();
+        (old_kids, new_kids)
+    })?;
+    web_apis::notify_dom_mutation(eng, nid, DomMutationEvent::ChildList { added, removed });
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1041,9 +1231,10 @@ fn cl_add(eng: &mut JsEngine, this: JsValue, args: &[JsValue], _: u64) -> Result
         .map(|&a| eng.value_to_string(a))
         .filter(|s| !s.is_empty())
         .collect();
-    with_dom_mut(eng, true, |dom| {
-        let mut classes: Vec<String> = dom
-            .get_attribute(nid, "class")
+    let old = with_dom_mut(eng, true, |dom| {
+        let prev = dom.get_attribute(nid, "class").map(ToOwned::to_owned);
+        let mut classes: Vec<String> = prev
+            .as_deref()
             .unwrap_or("")
             .split_ascii_whitespace()
             .map(ToOwned::to_owned)
@@ -1054,7 +1245,16 @@ fn cl_add(eng: &mut JsEngine, this: JsValue, args: &[JsValue], _: u64) -> Result
             }
         }
         dom.set_attribute(nid, "class", &classes.join(" "));
+        prev
     })?;
+    web_apis::notify_dom_mutation(
+        eng,
+        nid,
+        DomMutationEvent::Attribute {
+            name: "class".to_owned(),
+            old_value: old,
+        },
+    );
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1066,16 +1266,26 @@ fn cl_remove(
 ) -> Result<JsValue, JsError> {
     let nid = extract_node_id(eng, this, HOST_KIND_CLASSLIST)?;
     let to_remove: Vec<String> = args.iter().map(|&a| eng.value_to_string(a)).collect();
-    with_dom_mut(eng, true, |dom| {
-        let classes: Vec<&str> = dom
-            .get_attribute(nid, "class")
+    let old = with_dom_mut(eng, true, |dom| {
+        let prev = dom.get_attribute(nid, "class").map(ToOwned::to_owned);
+        let classes: Vec<&str> = prev
+            .as_deref()
             .unwrap_or("")
             .split_ascii_whitespace()
             .filter(|c| !to_remove.iter().any(|r| r == c))
             .collect();
         let joined = classes.join(" ");
         dom.set_attribute(nid, "class", &joined);
+        prev
     })?;
+    web_apis::notify_dom_mutation(
+        eng,
+        nid,
+        DomMutationEvent::Attribute {
+            name: "class".to_owned(),
+            old_value: old,
+        },
+    );
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1087,9 +1297,10 @@ fn cl_toggle(
 ) -> Result<JsValue, JsError> {
     let nid = extract_node_id(eng, this, HOST_KIND_CLASSLIST)?;
     let cls = arg_str(eng, args, 0);
-    let now_present = with_dom_mut(eng, true, |dom| {
-        let mut classes: Vec<String> = dom
-            .get_attribute(nid, "class")
+    let (now_present, old) = with_dom_mut(eng, true, |dom| {
+        let prev = dom.get_attribute(nid, "class").map(ToOwned::to_owned);
+        let mut classes: Vec<String> = prev
+            .as_deref()
             .unwrap_or("")
             .split_ascii_whitespace()
             .map(ToOwned::to_owned)
@@ -1102,8 +1313,16 @@ fn cl_toggle(
             true
         };
         dom.set_attribute(nid, "class", &classes.join(" "));
-        present
+        (present, prev)
     })?;
+    web_apis::notify_dom_mutation(
+        eng,
+        nid,
+        DomMutationEvent::Attribute {
+            name: "class".to_owned(),
+            old_value: old,
+        },
+    );
     Ok(JsValue::from_bool(now_present))
 }
 
@@ -1147,7 +1366,19 @@ fn el_set_attribute(
     let nid = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
     let name = arg_str(eng, args, 0);
     let val = arg_str(eng, args, 1);
-    with_dom_mut(eng, true, |dom| dom.set_attribute(nid, &name, &val))?;
+    let old = with_dom_mut(eng, true, |dom| {
+        let prev = dom.get_attribute(nid, &name).map(ToOwned::to_owned);
+        dom.set_attribute(nid, &name, &val);
+        prev
+    })?;
+    web_apis::notify_dom_mutation(
+        eng,
+        nid,
+        DomMutationEvent::Attribute {
+            name,
+            old_value: old,
+        },
+    );
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1159,7 +1390,19 @@ fn el_remove_attribute(
 ) -> Result<JsValue, JsError> {
     let nid = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
     let name = arg_str(eng, args, 0);
-    with_dom_mut(eng, true, |dom| dom.remove_attribute(nid, &name))?;
+    let old = with_dom_mut(eng, true, |dom| {
+        let prev = dom.get_attribute(nid, &name).map(ToOwned::to_owned);
+        dom.remove_attribute(nid, &name);
+        prev
+    })?;
+    web_apis::notify_dom_mutation(
+        eng,
+        nid,
+        DomMutationEvent::Attribute {
+            name,
+            old_value: old,
+        },
+    );
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1185,6 +1428,14 @@ fn el_append_child(
     let child_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let child_id = extract_node_id(eng, child_val, HOST_KIND_ELEMENT)?;
     with_dom_mut(eng, true, |dom| dom.append_child(parent_id, child_id))?;
+    web_apis::notify_dom_mutation(
+        eng,
+        parent_id,
+        DomMutationEvent::ChildList {
+            added: vec![child_id],
+            removed: Vec::new(),
+        },
+    );
     Ok(child_val)
 }
 
@@ -1194,16 +1445,38 @@ fn el_remove_child(
     args: &[JsValue],
     _: u64,
 ) -> Result<JsValue, JsError> {
-    let _parent_id = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
+    let parent_id = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
     let child_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let child_id = extract_node_id(eng, child_val, HOST_KIND_ELEMENT)?;
     with_dom_mut(eng, true, |dom| dom.remove_from_parent(child_id))?;
+    web_apis::notify_dom_mutation(
+        eng,
+        parent_id,
+        DomMutationEvent::ChildList {
+            added: Vec::new(),
+            removed: vec![child_id],
+        },
+    );
     Ok(child_val)
 }
 
 fn el_remove(eng: &mut JsEngine, this: JsValue, _: &[JsValue], _: u64) -> Result<JsValue, JsError> {
     let nid = extract_node_id(eng, this, HOST_KIND_ELEMENT)?;
-    with_dom_mut(eng, true, |dom| dom.remove_from_parent(nid))?;
+    let old_parent = with_dom_mut(eng, true, |dom| {
+        let p = dom.parent(nid);
+        dom.remove_from_parent(nid);
+        p
+    })?;
+    if let Some(parent_id) = old_parent {
+        web_apis::notify_dom_mutation(
+            eng,
+            parent_id,
+            DomMutationEvent::ChildList {
+                added: Vec::new(),
+                removed: vec![nid],
+            },
+        );
+    }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -1304,17 +1577,18 @@ fn native_style_set(
     let prop = arg_str(eng, args, 1);
     let val = arg_str(eng, args, 2);
 
-    with_dom_mut(eng, true, |dom| {
+    let old = with_dom_mut(eng, true, |dom| {
+        let prev = dom.get_attribute(nid, "style").map(ToOwned::to_owned);
         if prop == "__cssText" {
             dom.set_attribute(nid, "style", &val);
-            return;
+            return prev;
         }
         let key = if prop.starts_with("--") {
             prop
         } else {
             prop.to_ascii_lowercase()
         };
-        let raw = dom.get_attribute(nid, "style").unwrap_or("").to_owned();
+        let raw = prev.clone().unwrap_or_default();
         let mut decls = parse_inline_declarations(&raw);
         decls.retain(|d| d.name != key);
         if !val.trim().is_empty() {
@@ -1336,6 +1610,15 @@ fn native_style_set(
             .collect::<Vec<_>>()
             .join(" ");
         dom.set_attribute(nid, "style", &serialized);
+        prev
     })?;
+    web_apis::notify_dom_mutation(
+        eng,
+        nid,
+        DomMutationEvent::Attribute {
+            name: "style".to_owned(),
+            old_value: old,
+        },
+    );
     Ok(JsValue::UNDEFINED)
 }

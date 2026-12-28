@@ -32,14 +32,44 @@ fn install_map_set(engine: &mut JsEngine) -> Result<(), JsError> {
     engine.define_method(mp, "forEach", 1, map_for_each)?;
     engine.define_method(mp, "keys", 0, map_keys)?;
     engine.define_method(mp, "values", 0, map_values)?;
-    engine.define_method(mp, "entries", 0, map_entries)?;
+    let map_entries_fn = engine.register_static_method("entries", 0, 0, map_entries)?;
+    let entries_k = engine.interner.intern("entries");
+    let sym_iter_k = engine.interner.well_known.symbol_iterator;
+    engine.define_own_data(
+        mp,
+        entries_k,
+        JsValue::from_obj_id(map_entries_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
+    engine.define_own_data(
+        mp,
+        sym_iter_k,
+        JsValue::from_obj_id(map_entries_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
+    engine.define_non_enum_getter(mp, "size", 0, map_size_getter)?;
+    let tag_k = engine.interner.well_known.symbol_to_string_tag;
+    let map_tag = engine.alloc_string_val("Map".to_owned())?;
+    engine.define_own_data(
+        mp,
+        tag_k,
+        map_tag,
+        PropFlags::from_bits(PropFlags::CONFIGURABLE),
+    );
 
     let map_ctor = engine.register_static_fn("Map", 0, 0, map_ctor)?;
     let proto_k = engine.interner.well_known.prototype;
+    let ctor_k = engine.interner.well_known.constructor;
     engine.define_own_data(
         map_ctor,
         proto_k,
         JsValue::from_obj_id(mp),
+        PropFlags::DATA_READONLY,
+    );
+    engine.define_own_data(
+        mp,
+        ctor_k,
+        JsValue::from_obj_id(map_ctor),
         PropFlags::DATA_NON_ENUM,
     );
     engine.set_global("Map", JsValue::from_obj_id(map_ctor));
@@ -50,18 +80,90 @@ fn install_map_set(engine: &mut JsEngine) -> Result<(), JsError> {
     engine.define_method(sp, "delete", 1, set_delete)?;
     engine.define_method(sp, "clear", 0, set_clear)?;
     engine.define_method(sp, "forEach", 1, set_for_each)?;
-    engine.define_method(sp, "values", 0, set_values)?;
-    engine.define_method(sp, "keys", 0, set_values)?;
+    engine.define_method(sp, "entries", 0, set_entries)?;
+    let set_values_fn = engine.register_static_method("values", 0, 0, set_values)?;
+    let values_k = engine.interner.intern("values");
+    let keys_k = engine.interner.intern("keys");
+    engine.define_own_data(
+        sp,
+        values_k,
+        JsValue::from_obj_id(set_values_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
+    engine.define_own_data(
+        sp,
+        keys_k,
+        JsValue::from_obj_id(set_values_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
+    engine.define_own_data(
+        sp,
+        sym_iter_k,
+        JsValue::from_obj_id(set_values_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
+    engine.define_non_enum_getter(sp, "size", 0, set_size_getter)?;
+    let set_tag = engine.alloc_string_val("Set".to_owned())?;
+    engine.define_own_data(
+        sp,
+        tag_k,
+        set_tag,
+        PropFlags::from_bits(PropFlags::CONFIGURABLE),
+    );
 
     let set_ctor = engine.register_static_fn("Set", 0, 0, set_ctor)?;
     engine.define_own_data(
         set_ctor,
         proto_k,
         JsValue::from_obj_id(sp),
+        PropFlags::DATA_READONLY,
+    );
+    engine.define_own_data(
+        sp,
+        ctor_k,
+        JsValue::from_obj_id(set_ctor),
         PropFlags::DATA_NON_ENUM,
     );
     engine.set_global("Set", JsValue::from_obj_id(set_ctor));
     Ok(())
+}
+
+fn map_size_getter(
+    engine: &mut JsEngine,
+    this: JsValue,
+    _args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let Some(oid) = this.as_obj_id() else {
+        return Err(JsError::TypeError(
+            "Method get Map.prototype.size called on incompatible receiver".into(),
+        ));
+    };
+    match engine.heap.get_obj(oid).map(|o| &o.kind) {
+        Some(ObjectKind::Map { entries }) => Ok(JsValue::from_usize(entries.len())),
+        _ => Err(JsError::TypeError(
+            "Method get Map.prototype.size called on incompatible receiver".into(),
+        )),
+    }
+}
+
+fn set_size_getter(
+    engine: &mut JsEngine,
+    this: JsValue,
+    _args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let Some(oid) = this.as_obj_id() else {
+        return Err(JsError::TypeError(
+            "Method get Set.prototype.size called on incompatible receiver".into(),
+        ));
+    };
+    match engine.heap.get_obj(oid).map(|o| &o.kind) {
+        Some(ObjectKind::Set { entries }) => Ok(JsValue::from_usize(entries.len())),
+        _ => Err(JsError::TypeError(
+            "Method get Set.prototype.size called on incompatible receiver".into(),
+        )),
+    }
 }
 
 fn map_ctor(
@@ -244,8 +346,8 @@ fn map_keys(
             ObjectKind::Map { entries } => Some(entries.iter().map(|(k, _)| *k).collect()),
             _ => None,
         })
-        .unwrap_or_default();
-    engine.alloc_array(ks)
+        .ok_or_else(|| JsError::TypeError("Map.prototype.keys called on non-Map".into()))?;
+    engine.make_builtin_iterator(ks)
 }
 
 fn map_values(
@@ -261,8 +363,8 @@ fn map_values(
             ObjectKind::Map { entries } => Some(entries.iter().map(|(_, v)| *v).collect()),
             _ => None,
         })
-        .unwrap_or_default();
-    engine.alloc_array(vs)
+        .ok_or_else(|| JsError::TypeError("Map.prototype.values called on non-Map".into()))?;
+    engine.make_builtin_iterator(vs)
 }
 
 fn map_entries(
@@ -278,12 +380,12 @@ fn map_entries(
             ObjectKind::Map { entries } => Some(entries.clone()),
             _ => None,
         })
-        .unwrap_or_default();
+        .ok_or_else(|| JsError::TypeError("Map.prototype.entries called on non-Map".into()))?;
     let mut out = Vec::with_capacity(raw.len());
     for (k, v) in raw {
         out.push(engine.alloc_array(vec![k, v])?);
     }
-    engine.alloc_array(out)
+    engine.make_builtin_iterator(out)
 }
 
 fn set_ctor(
@@ -427,8 +529,29 @@ fn set_values(
             ObjectKind::Set { entries } => Some(entries.clone()),
             _ => None,
         })
-        .unwrap_or_default();
-    engine.alloc_array(entries)
+        .ok_or_else(|| JsError::TypeError("Set.prototype.values called on non-Set".into()))?;
+    engine.make_builtin_iterator(entries)
+}
+
+fn set_entries(
+    engine: &mut JsEngine,
+    this: JsValue,
+    _args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let entries = this
+        .as_obj_id()
+        .and_then(|id| engine.heap.get_obj(id))
+        .and_then(|o| match &o.kind {
+            ObjectKind::Set { entries } => Some(entries.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| JsError::TypeError("Set.prototype.entries called on non-Set".into()))?;
+    let mut pairs = Vec::with_capacity(entries.len());
+    for v in entries {
+        pairs.push(engine.alloc_array(vec![v, v])?);
+    }
+    engine.make_builtin_iterator(pairs)
 }
 
 // ---------------------------------------------------------------------------
@@ -809,15 +932,20 @@ fn install_errors(engine: &mut JsEngine) -> Result<(), JsError> {
         eng.alloc_string_val(s)
     })?;
     let proto_k = engine.interner.well_known.prototype;
-    let names = [
-        ("Error", 0u64),
-        ("TypeError", 1),
-        ("ReferenceError", 2),
-        ("RangeError", 3),
-        ("SyntaxError", 4),
-        ("URIError", 5),
+    let ctor_k = engine.interner.well_known.constructor;
+    let name_k = engine.interner.well_known.name;
+    let msg_k = engine.interner.well_known.message;
+
+    let specs = [
+        ("Error", 0u64, engine.error_proto),
+        ("TypeError", 1, engine.type_error_proto),
+        ("ReferenceError", 2, engine.reference_error_proto),
+        ("RangeError", 3, engine.range_error_proto),
+        ("SyntaxError", 4, engine.syntax_error_proto),
+        ("URIError", 5, engine.uri_error_proto),
+        ("EvalError", 6, engine.eval_error_proto),
     ];
-    for &(name, tag) in &names {
+    for &(name, tag, proto_id) in &specs {
         let ctor = engine.register_static_fn(name, 1, tag, |eng, _, args, t| {
             let err_name = match t {
                 1 => "TypeError",
@@ -825,6 +953,7 @@ fn install_errors(engine: &mut JsEngine) -> Result<(), JsError> {
                 3 => "RangeError",
                 4 => "SyntaxError",
                 5 => "URIError",
+                6 => "EvalError",
                 _ => "Error",
             };
             let msg = args
@@ -835,14 +964,45 @@ fn install_errors(engine: &mut JsEngine) -> Result<(), JsError> {
             let oid = eng.alloc_error(err_name, &msg)?;
             Ok(JsValue::from_obj_id(oid))
         })?;
+        let name_val = engine.alloc_string_val(name.to_owned())?;
+        let empty_val = JsValue::from_key_id(engine.interner.well_known.empty);
         engine.define_own_data(
             ctor,
             proto_k,
-            JsValue::from_obj_id(ep),
+            JsValue::from_obj_id(proto_id),
+            PropFlags::DATA_READONLY,
+        );
+        engine.define_own_data(
+            proto_id,
+            ctor_k,
+            JsValue::from_obj_id(ctor),
             PropFlags::DATA_NON_ENUM,
         );
+        engine.define_own_data(proto_id, name_k, name_val, PropFlags::DATA_NON_ENUM);
+        engine.define_own_data(proto_id, msg_k, empty_val, PropFlags::DATA_NON_ENUM);
         engine.set_global(name, JsValue::from_obj_id(ctor));
     }
+
+    // Install shared `%IteratorPrototype%` methods (`next` and `[Symbol.iterator]() { return this; }`)
+    let ip = engine.iterator_proto;
+    engine.define_method(ip, "next", 0, |eng, this, _, _| {
+        let (val, done) = eng.advance_builtin_iterator(this)?;
+        let res = eng.alloc_ordinary_object()?;
+        let val_k = eng.interner.well_known.value;
+        let done_k = eng.interner.well_known.done;
+        eng.define_own_data(res, val_k, val, PropFlags::DATA_DEFAULT);
+        eng.define_own_data(res, done_k, JsValue::from_bool(done), PropFlags::DATA_DEFAULT);
+        Ok(JsValue::from_obj_id(res))
+    })?;
+    let iter_self_fn =
+        engine.register_static_method("[Symbol.iterator]", 0, 0, |_, this, _, _| Ok(this))?;
+    let sym_iter_k = engine.interner.well_known.symbol_iterator;
+    engine.define_own_data(
+        ip,
+        sym_iter_k,
+        JsValue::from_obj_id(iter_self_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
     Ok(())
 }
 
@@ -870,10 +1030,17 @@ fn install_regexp(engine: &mut JsEngine) -> Result<(), JsError> {
         Ok(JsValue::from_obj_id(oid))
     })?;
     let proto_k = engine.interner.well_known.prototype;
+    let ctor_k = engine.interner.well_known.constructor;
     engine.define_own_data(
         re_ctor,
         proto_k,
         JsValue::from_obj_id(rp),
+        PropFlags::DATA_READONLY,
+    );
+    engine.define_own_data(
+        rp,
+        ctor_k,
+        JsValue::from_obj_id(re_ctor),
         PropFlags::DATA_NON_ENUM,
     );
     engine.set_global("RegExp", JsValue::from_obj_id(re_ctor));
@@ -958,7 +1125,7 @@ fn regexp_test(
 }
 
 fn install_symbol(engine: &mut JsEngine) -> Result<(), JsError> {
-    let sym_fn = engine.register_static_fn("Symbol", 1, 0, |eng, _, args, _| {
+    let sym_fn = engine.register_static_method("Symbol", 0, 0, |eng, _, args, _| {
         let desc = args
             .first()
             .filter(|v| !v.is_undefined())
@@ -969,13 +1136,24 @@ fn install_symbol(engine: &mut JsEngine) -> Result<(), JsError> {
     let iter_k = engine.interner.intern("iterator");
     let sym_iter = JsValue::from_sym_id(engine.symbol_iterator);
     engine.define_own_data(sym_fn, iter_k, sym_iter, PropFlags::DATA_READONLY);
+    let tag_k = engine.interner.intern("toStringTag");
+    let sym_tag = JsValue::from_sym_id(engine.symbol_to_string_tag);
+    engine.define_own_data(sym_fn, tag_k, sym_tag, PropFlags::DATA_READONLY);
     engine.set_global("Symbol", JsValue::from_obj_id(sym_fn));
     Ok(())
 }
 
 fn install_json(engine: &mut JsEngine) -> Result<(), JsError> {
     let json_obj = engine.alloc_dict_object()?;
-    engine.define_method(json_obj, "parse", 1, |eng, _, args, _| {
+    let tag_k = engine.interner.well_known.symbol_to_string_tag;
+    let json_tag = engine.alloc_string_val("JSON".to_owned())?;
+    engine.define_own_data(
+        json_obj,
+        tag_k,
+        json_tag,
+        PropFlags::from_bits(PropFlags::CONFIGURABLE),
+    );
+    engine.define_method(json_obj, "parse", 2, |eng, _, args, _| {
         let s = eng.value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
         json_parse(eng, &s)
     })?;
@@ -1026,7 +1204,7 @@ fn install_console_and_microtasks(engine: &mut JsEngine) -> Result<(), JsError> 
     }
     engine.set_global("console", JsValue::from_obj_id(console));
 
-    let qm = engine.register_static_fn("queueMicrotask", 1, 0, |eng, _, args, _| {
+    let qm = engine.register_static_method("queueMicrotask", 1, 0, |eng, _, args, _| {
         let Some(cb) = args.first().and_then(|v| v.as_obj_id()) else {
             return Err(JsError::TypeError("queueMicrotask callback must be a function".into()));
         };

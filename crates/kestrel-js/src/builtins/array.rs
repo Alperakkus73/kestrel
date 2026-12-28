@@ -33,6 +33,23 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
     engine.define_method(ap, "flatMap", 1, arr_flat_map)?;
     engine.define_method(ap, "fill", 1, arr_fill)?;
     engine.define_method(ap, "at", 1, arr_at)?;
+    engine.define_method(ap, "keys", 0, arr_keys)?;
+    engine.define_method(ap, "entries", 0, arr_entries)?;
+    let values_fn = engine.register_static_method("values", 0, 0, arr_values)?;
+    let values_k = engine.interner.intern("values");
+    let sym_iter_k = engine.interner.well_known.symbol_iterator;
+    engine.define_own_data(
+        ap,
+        values_k,
+        JsValue::from_obj_id(values_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
+    engine.define_own_data(
+        ap,
+        sym_iter_k,
+        JsValue::from_obj_id(values_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
     engine.define_method(ap, "toString", 0, |eng, this, _, _| {
         arr_join(eng, this, &[], 0)
     })?;
@@ -44,7 +61,7 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
         arr_ctor,
         proto_k,
         JsValue::from_obj_id(ap),
-        PropFlags::DATA_NON_ENUM,
+        PropFlags::DATA_READONLY,
     );
     engine.define_own_data(
         ap,
@@ -57,6 +74,73 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
     engine.define_method(arr_ctor, "of", 0, arr_of)?;
     engine.set_global("Array", JsValue::from_obj_id(arr_ctor));
     Ok(())
+}
+
+fn arr_keys(
+    engine: &mut JsEngine,
+    this: JsValue,
+    _args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    if this.is_nullish() {
+        return Err(JsError::TypeError(
+            "Array.prototype.keys called on null or undefined".into(),
+        ));
+    }
+    let len_k = engine.interner.well_known.length;
+    let len_v = engine.get_property(this, len_k)?;
+    let len = (engine.to_number(len_v).max(0.0) as usize).min(1_000_000);
+    let keys: Vec<JsValue> = (0..len).map(JsValue::from_usize).collect();
+    engine.make_builtin_iterator(keys)
+}
+
+fn arr_values(
+    engine: &mut JsEngine,
+    this: JsValue,
+    _args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    if this.is_nullish() {
+        return Err(JsError::TypeError(
+            "Array.prototype.values called on null or undefined".into(),
+        ));
+    }
+    if let Some(oid) = this.as_obj_id() {
+        if let Some(ObjectKind::Array(elems)) = engine.heap.get_obj(oid).map(|o| &o.kind) {
+            let items = elems.clone();
+            return engine.make_builtin_iterator(items);
+        }
+    }
+    let len_k = engine.interner.well_known.length;
+    let len_v = engine.get_property(this, len_k)?;
+    let len = (engine.to_number(len_v).max(0.0) as usize).min(1_000_000);
+    let mut items = Vec::with_capacity(len);
+    for i in 0..len {
+        items.push(engine.get_index(this, i)?);
+    }
+    engine.make_builtin_iterator(items)
+}
+
+fn arr_entries(
+    engine: &mut JsEngine,
+    this: JsValue,
+    _args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    if this.is_nullish() {
+        return Err(JsError::TypeError(
+            "Array.prototype.entries called on null or undefined".into(),
+        ));
+    }
+    let len_k = engine.interner.well_known.length;
+    let len_v = engine.get_property(this, len_k)?;
+    let len = (engine.to_number(len_v).max(0.0) as usize).min(1_000_000);
+    let mut pairs = Vec::with_capacity(len);
+    for i in 0..len {
+        let v = engine.get_index(this, i)?;
+        pairs.push(engine.alloc_array(vec![JsValue::from_usize(i), v])?);
+    }
+    engine.make_builtin_iterator(pairs)
 }
 
 fn array_ctor(

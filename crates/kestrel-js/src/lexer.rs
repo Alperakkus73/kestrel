@@ -176,8 +176,12 @@ impl<'a> Lexer<'a> {
         let mut lex = Self::new(source);
         let mut tokens = Vec::with_capacity((source.len() / 5).max(16));
         loop {
+            let prev_pos = lex.pos;
             let tok = lex.next_token()?;
             let is_eof = matches!(tok.kind, TokenKind::Eof);
+            if !is_eof && lex.pos == prev_pos {
+                return Err(lex.err("Unexpected token (lexer made no progress)"));
+            }
             tokens.push(tok);
             if is_eof {
                 break;
@@ -217,28 +221,74 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn is_line_terminator_here(&self) -> Option<usize> {
+        match self.peek()? {
+            b'\n' => Some(1),
+            b'\r' => Some(1),
+            // U+2028 (LS: E2 80 A8) and U+2029 (PS: E2 80 A9)
+            0xE2 if self.peek_at(1) == Some(0x80)
+                && matches!(self.peek_at(2), Some(0xA8 | 0xA9)) =>
+            {
+                Some(3)
+            }
+            _ => None,
+        }
+    }
+
     fn skip_ws_and_comments(&mut self) -> Result<bool, LexError> {
         let mut saw_newline = false;
         loop {
             match self.peek() {
-                Some(b' ' | b'\t' | b'\x0B' | b'\x0C' | b'\r') => {
+                Some(b' ' | b'\t' | b'\x0B' | b'\x0C') => {
                     self.advance();
                 }
                 Some(b'\n') => {
                     saw_newline = true;
                     self.advance();
                 }
-                // UTF-8 BOM or NBSP
+                Some(b'\r') => {
+                    saw_newline = true;
+                    self.advance();
+                    if self.peek() == Some(b'\n') {
+                        self.advance();
+                    } else {
+                        self.line += 1;
+                        self.col = 1;
+                    }
+                }
+                // UTF-8 BOM (U+FEFF)
                 Some(0xEF) if self.peek_at(1) == Some(0xBB) && self.peek_at(2) == Some(0xBF) => {
-                    self.advance();
-                    self.advance();
-                    self.advance();
+                    self.pos += 3;
+                    self.col += 1;
+                }
+                // Unicode Line Terminators U+2028 / U+2029
+                Some(0xE2)
+                    if self.peek_at(1) == Some(0x80)
+                        && matches!(self.peek_at(2), Some(0xA8 | 0xA9)) =>
+                {
+                    saw_newline = true;
+                    self.pos += 3;
+                    self.line += 1;
+                    self.col = 1;
+                }
+                // Any other Unicode whitespace (NBSP U+00A0, Zs space separators, etc.)
+                Some(b) if b >= 0x80 => {
+                    if let Ok(rest) = std::str::from_utf8(&self.src[self.pos..]) {
+                        if let Some(ch) = rest.chars().next() {
+                            if ch.is_whitespace() || ch == '\u{FEFF}' {
+                                self.pos += ch.len_utf8();
+                                self.col += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'/') => {
                     self.advance();
                     self.advance();
-                    while let Some(b) = self.peek() {
-                        if b == b'\n' {
+                    while self.pos < self.src.len() {
+                        if self.is_line_terminator_here().is_some() {
                             break;
                         }
                         self.advance();
@@ -248,10 +298,17 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     self.advance();
                     let mut closed = false;
-                    while let Some(b) = self.advance() {
-                        if b == b'\n' {
+                    while self.pos < self.src.len() {
+                        if let Some(lt_len) = self.is_line_terminator_here() {
                             saw_newline = true;
+                            self.pos += lt_len;
+                            self.line += 1;
+                            self.col = 1;
+                            continue;
                         }
+                        let Some(b) = self.advance() else {
+                            break;
+                        };
                         if b == b'*' && self.peek() == Some(b'/') {
                             self.advance();
                             closed = true;
@@ -268,8 +325,8 @@ impl<'a> Lexer<'a> {
                         && self.peek_at(2) == Some(b'-')
                         && self.peek_at(3) == Some(b'-') =>
                 {
-                    while let Some(b) = self.peek() {
-                        if b == b'\n' {
+                    while self.pos < self.src.len() {
+                        if self.is_line_terminator_here().is_some() {
                             break;
                         }
                         self.advance();
@@ -1006,6 +1063,10 @@ impl<'a> Lexer<'a> {
             } else {
                 break;
             }
+        }
+        if out.is_empty() {
+            let ch = self.next_utf8_char()?;
+            return Err(self.err(format!("Unexpected character '{ch}'")));
         }
         let kind = match out.as_str() {
             "var" => TokenKind::Var,

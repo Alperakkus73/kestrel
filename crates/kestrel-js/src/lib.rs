@@ -14,12 +14,15 @@ pub mod compiler;
 pub mod heap;
 pub mod interner;
 pub mod lexer;
+pub mod module;
 pub mod parser;
 pub mod shape;
+pub mod test262;
 pub mod value;
 pub mod vm;
 
-pub use heap::{HeapStats, JsObject, ObjectKind, SlotValue};
+pub use heap::{HeapStats, JsObject, ObjectKind, SlotValue, TypedArrayKind};
+pub use module::{InMemoryModuleLoader, ModuleLoader};
 pub use shape::{PropFlags, ShapeId};
 pub use value::{JsValue, KeyId, ObjId, StrId, SymId};
 pub use vm::{BoxedHostFn, IcStats, JsEngine, JsError, JsLimits, StaticNativeFn};

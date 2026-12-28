@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "boa-legacy")]
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "boa-legacy")]
 use std::time::Instant;
 
@@ -39,6 +39,7 @@ use boa_engine::{
     js_string, Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, Source,
 };
+use kestrel_js::ModuleLoader;
 use kestrel_types::{KestrelError, KestrelResult, Viewport};
 #[cfg(feature = "boa-legacy")]
 use url::Url;
@@ -67,8 +68,39 @@ pub enum JsEngineKind {
     Boa,
 }
 
-/// Runtime sandbox limits and environment configuration for JavaScript execution.
+/// Outbound HTTP request passed from JavaScript `fetch()` to [`FetchHandler`].
 #[derive(Debug, Clone)]
+pub struct FetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+/// HTTP response returned from [`FetchHandler`] to JavaScript `fetch()`.
+#[derive(Debug, Clone)]
+pub struct FetchResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Pluggable host network/resource handler backing Web `fetch()` (and fallback ES module fetching).
+pub trait FetchHandler: Send + Sync {
+    fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, String>;
+}
+
+/// Executable script unit distinguishing classic `<script>` from ES2024 `<script type="module">`.
+#[derive(Debug, Clone)]
+pub enum ScriptUnit {
+    Classic(String),
+    Module { specifier: String, source: String },
+}
+
+/// Runtime sandbox limits and environment configuration for JavaScript execution.
+#[derive(Clone)]
 pub struct JsConfig {
     /// Selected JavaScript engine backend (defaults to [`JsEngineKind::KestrelJs`]).
     pub engine: JsEngineKind,
@@ -80,6 +112,30 @@ pub struct JsConfig {
     pub stack_size_limit: usize,
     /// Value exposed on `navigator.userAgent`.
     pub user_agent: String,
+    /// Optional pluggable HTTP handler backing `fetch()` (and fallback module loading).
+    pub fetch_handler: Option<Arc<dyn FetchHandler>>,
+    /// Optional pluggable ES2024 module loader backing `import` / dynamic `import()`.
+    pub module_loader: Option<Arc<dyn ModuleLoader>>,
+    /// Maximum timer/rAF macrotask ticks drained per `eval_scripts` / event dispatch.
+    pub max_event_loop_ticks: usize,
+    /// Maximum virtual clock window (ms) drained automatically on page load / click.
+    pub max_virtual_clock_ms: u64,
+}
+
+impl std::fmt::Debug for JsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsConfig")
+            .field("engine", &self.engine)
+            .field("loop_iteration_limit", &self.loop_iteration_limit)
+            .field("recursion_limit", &self.recursion_limit)
+            .field("stack_size_limit", &self.stack_size_limit)
+            .field("user_agent", &self.user_agent)
+            .field("has_fetch_handler", &self.fetch_handler.is_some())
+            .field("has_module_loader", &self.module_loader.is_some())
+            .field("max_event_loop_ticks", &self.max_event_loop_ticks)
+            .field("max_virtual_clock_ms", &self.max_virtual_clock_ms)
+            .finish()
+    }
 }
 
 impl Default for JsConfig {
@@ -90,6 +146,10 @@ impl Default for JsConfig {
             recursion_limit: 128,
             stack_size_limit: 4096,
             user_agent: DEFAULT_USER_AGENT.to_owned(),
+            fetch_handler: None,
+            module_loader: None,
+            max_event_loop_ticks: 256,
+            max_virtual_clock_ms: 5_000,
         }
     }
 }
@@ -371,6 +431,64 @@ impl JsRuntime {
                     local_storage: b.local_storage.clone(),
                 }
             }
+        }
+    }
+
+    /// Executes a mix of classic `<script>` and ES2024 `<script type="module">` units against `dom`.
+    pub fn eval_script_units(&mut self, dom: &mut ArenaDom, units: &[ScriptUnit]) -> JsExecReport {
+        match &mut self.backend {
+            JsRuntimeBackend::Kestrel(rt) => rt.eval_script_units(dom, units),
+            #[cfg(feature = "boa-legacy")]
+            JsRuntimeBackend::Boa { .. } => {
+                let classic: Vec<&str> = units
+                    .iter()
+                    .map(|u| match u {
+                        ScriptUnit::Classic(s) | ScriptUnit::Module { source: s, .. } => s.as_str(),
+                    })
+                    .collect();
+                self.eval_scripts(dom, &classic)
+            }
+        }
+    }
+
+    /// Registers an in-memory ES2024 module source accessible to `import` / dynamic `import()`.
+    pub fn register_module(&mut self, specifier: impl Into<String>, source: impl Into<String>) {
+        match &mut self.backend {
+            JsRuntimeBackend::Kestrel(rt) => rt.register_module(specifier, source),
+            #[cfg(feature = "boa-legacy")]
+            JsRuntimeBackend::Boa { .. } => {
+                let _ = (specifier, source);
+            }
+        }
+    }
+
+    /// Evaluates a single ES2024 module against `dom`.
+    pub fn eval_module(
+        &mut self,
+        dom: &mut ArenaDom,
+        specifier: &str,
+        source: &str,
+    ) -> KestrelResult<JsExecReport> {
+        let report = self.eval_script_units(
+            dom,
+            &[ScriptUnit::Module {
+                specifier: specifier.to_owned(),
+                source: source.to_owned(),
+            }],
+        );
+        if let Some(first_err) = report.errors.first() {
+            Err(KestrelError::JsExecution(first_err.clone()))
+        } else {
+            Ok(report)
+        }
+    }
+
+    /// Advances the virtual event-loop clock by `advance_ms` and fires due timers/rAF/microtasks.
+    pub fn tick_event_loop(&mut self, dom: &mut ArenaDom, advance_ms: u64) -> JsExecReport {
+        match &mut self.backend {
+            JsRuntimeBackend::Kestrel(rt) => rt.tick_event_loop(dom, advance_ms),
+            #[cfg(feature = "boa-legacy")]
+            JsRuntimeBackend::Boa { .. } => JsExecReport::default(),
         }
     }
 
@@ -2089,6 +2207,59 @@ impl JsPageHandle {
                     JsExecReport::default()
                 }
             }
+        }
+    }
+
+    pub fn eval_script_units(&self, dom: &mut ArenaDom, units: Vec<ScriptUnit>) -> JsExecReport {
+        match &self.backend {
+            JsPageBackend::Kestrel(mu) => {
+                let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rt) = guard.as_deref_mut() {
+                    rt.eval_script_units(dom, &units)
+                } else {
+                    JsExecReport::default()
+                }
+            }
+            #[cfg(feature = "boa-legacy")]
+            JsPageBackend::Boa { .. } => {
+                let classic: Vec<String> = units
+                    .into_iter()
+                    .map(|u| match u {
+                        ScriptUnit::Classic(s) | ScriptUnit::Module { source: s, .. } => s,
+                    })
+                    .collect();
+                self.eval_scripts(dom, classic)
+            }
+        }
+    }
+
+    pub fn register_module(&self, specifier: impl Into<String>, source: impl Into<String>) {
+        match &self.backend {
+            JsPageBackend::Kestrel(mu) => {
+                let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rt) = guard.as_deref_mut() {
+                    rt.register_module(specifier, source);
+                }
+            }
+            #[cfg(feature = "boa-legacy")]
+            JsPageBackend::Boa { .. } => {
+                let _ = (specifier, source);
+            }
+        }
+    }
+
+    pub fn tick_event_loop(&self, dom: &mut ArenaDom, advance_ms: u64) -> JsExecReport {
+        match &self.backend {
+            JsPageBackend::Kestrel(mu) => {
+                let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rt) = guard.as_deref_mut() {
+                    rt.tick_event_loop(dom, advance_ms)
+                } else {
+                    JsExecReport::default()
+                }
+            }
+            #[cfg(feature = "boa-legacy")]
+            JsPageBackend::Boa { .. } => JsExecReport::default(),
         }
     }
 

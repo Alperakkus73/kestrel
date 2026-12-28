@@ -98,14 +98,27 @@ pub enum Op {
     SetProp { key: KeyId, ic: u32 },
     /// Define own data property in object literal (stack: `[obj, val]` -> `[obj]`).
     DefineDataProp(KeyId),
-    /// Define getter (`is_getter=true`) or setter on object (stack: `[obj, fn]` -> `[obj]`).
-    DefineAccessorProp { key: KeyId, is_getter: bool },
+    /// Define non-enumerable class method property (stack: `[obj, val]` -> `[obj]`).
+    DefineMethodProp(KeyId),
+    /// Define getter (`is_getter=true`) or setter on object/class (stack: `[obj, fn]` -> `[obj]`).
+    DefineAccessorProp {
+        key: KeyId,
+        is_getter: bool,
+        enumerable: bool,
+    },
     /// Computed property read: `[obj, key]` -> `[val]`.
     GetElem,
     /// Computed property write: `[obj, key, val]` -> `[val]`.
     SetElem,
     /// Define computed own data property on literal: `[obj, key, val]` -> `[obj]`.
     DefineComputedProp,
+    /// Define computed non-enumerable class method: `[obj, key, val]` -> `[obj]`.
+    DefineComputedMethodProp,
+    /// Define computed getter or setter on literal/class: `[obj, key, fn]` -> `[obj]`.
+    DefineComputedAccessor {
+        is_getter: bool,
+        enumerable: bool,
+    },
     /// Delete named property: `[obj]` -> `[bool]`.
     DeleteProp(KeyId),
     /// Delete computed property: `[obj, key]` -> `[bool]`.
@@ -197,6 +210,16 @@ pub enum Op {
     Throw,
     /// Enter `finally` block preserving pending exception if any.
     EndFinally,
+
+    // ES Modules
+    /// Dynamic `import(specifier)`: pops specifier, pushes `Promise<ModuleNamespace>`.
+    DynamicImport,
+    /// Push `{ url }` metadata object for the active ES module.
+    ImportMeta,
+    /// Define enumerable live getter on exports object: pops `[exports_obj, getter_fn]`.
+    ExportLiveBinding(KeyId),
+    /// Copy/forward all non-`"default"` keys from dep namespace onto exports object: pops `[exports_obj, dep_ns]`.
+    ExportStar,
 }
 
 /// Compiled bytecode chunk for a script or JS function.

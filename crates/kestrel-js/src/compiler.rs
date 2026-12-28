@@ -182,6 +182,10 @@ pub struct Compiler<'a> {
     heap: &'a mut Heap,
     interner: &'a mut StringInterner,
     frames: Vec<FnCompiler>,
+    /// Map from module dependency specifier string -> hidden module-local `KeyId` holding its namespace object.
+    module_dep_slots: ahash::AHashMap<String, KeyId>,
+    /// Live import bindings: `local_ident_key -> (dep_slot_hidden_key, imported_export_key)`.
+    module_imports: ahash::AHashMap<KeyId, (KeyId, KeyId)>,
 }
 
 impl<'a> Compiler<'a> {
@@ -195,6 +199,8 @@ impl<'a> Compiler<'a> {
             heap,
             interner,
             frames: vec![FnCompiler::new(main_name, true, false, false)],
+            module_dep_slots: ahash::AHashMap::new(),
+            module_imports: ahash::AHashMap::new(),
         };
         compiler.cur_mut().proto.strict = program.strict;
         if let Some(slot) = compiler.cur().completion_slot {
@@ -215,6 +221,113 @@ impl<'a> Compiler<'a> {
         } else {
             compiler.cur_mut().proto.emit(Op::Undefined);
         }
+        compiler.cur_mut().proto.emit(Op::Return);
+
+        let proto = compiler.frames.pop().unwrap().proto;
+        Ok(compiler.heap.add_proto(proto))
+    }
+
+    /// Compile an ES2024 module with isolated lexical scope, live export getters, and live import bindings.
+    ///
+    /// Expects 2 runtime arguments: `(exports_namespace_obj, deps_namespace_array)`.
+    pub fn compile_module(
+        program: &Program,
+        dep_specifiers: &[String],
+        heap: &'a mut Heap,
+        interner: &'a mut StringInterner,
+    ) -> Result<u32, CompileError> {
+        let mod_name = interner.intern("<module>");
+        let mut compiler = Self {
+            heap,
+            interner,
+            frames: vec![FnCompiler::new(mod_name, false, false, false)],
+            module_dep_slots: ahash::AHashMap::new(),
+            module_imports: ahash::AHashMap::new(),
+        };
+        compiler.cur_mut().proto.strict = true;
+        compiler.cur_mut().proto.param_count = 2;
+
+        // Parameter 0: `__kestrel_exports`, Parameter 1: `__kestrel_deps`
+        let exp_k = compiler.interner.intern("__kestrel_exports");
+        let deps_k = compiler.interner.intern("__kestrel_deps");
+        compiler.cur_mut().declare_local(exp_k, true); // slot 0
+        compiler.cur_mut().declare_local(deps_k, true); // slot 1
+
+        // Unpack each pre-evaluated dependency namespace into a named module-local slot.
+        for (idx, spec) in dep_specifiers.iter().enumerate() {
+            let hidden = compiler.interner.intern(&format!("__kestrel_dep_{idx}"));
+            let slot = compiler.cur_mut().declare_local(hidden, true);
+            compiler.cur_mut().proto.emit(Op::GetLocal(1)); // __kestrel_deps
+            compiler.cur_mut().proto.emit(Op::Int(idx as i32));
+            compiler.cur_mut().proto.emit(Op::GetElem);
+            compiler.cur_mut().proto.emit(Op::SetLocal(slot));
+            compiler.cur_mut().proto.emit(Op::Pop);
+            compiler.module_dep_slots.insert(spec.clone(), hidden);
+        }
+
+        // Link all static `import` bindings BEFORE hoisting so hoisted functions can read imports!
+        for stmt in &program.body {
+            if let Stmt::Import { specifiers, source } = stmt {
+                let dep_key = compiler
+                    .module_dep_slots
+                    .get(source)
+                    .copied()
+                    .ok_or_else(|| CompileError(format!("Missing dependency slot for '{source}'")))?;
+                for sp in specifiers {
+                    match sp {
+                        ImportSpecifier::Namespace(local) => {
+                            let local_k = compiler.interner.intern(local);
+                            let local_slot = compiler.cur_mut().declare_local(local_k, true);
+                            if let VarRef::Local(dep_slot) = compiler.resolve_var(dep_key) {
+                                compiler.cur_mut().proto.emit(Op::GetLocal(dep_slot));
+                                compiler.cur_mut().proto.emit(Op::SetLocal(local_slot));
+                                compiler.cur_mut().proto.emit(Op::Pop);
+                            }
+                        }
+                        ImportSpecifier::Default(local) => {
+                            let local_k = compiler.interner.intern(local);
+                            let def_k = compiler.interner.well_known.default;
+                            compiler.module_imports.insert(local_k, (dep_key, def_k));
+                        }
+                        ImportSpecifier::Named { imported, local } => {
+                            let local_k = compiler.interner.intern(local);
+                            let imp_k = compiler.interner.intern(imported);
+                            compiler.module_imports.insert(local_k, (dep_key, imp_k));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hoist module-local `var`/`let`/`const`/`class`/`function` (including exported declarations).
+        compiler.hoist_statements(&program.body, true)?;
+
+        // Bind live export getters for hoisted `export function` immediately (handles circular imports!).
+        for stmt in &program.body {
+            match stmt {
+                Stmt::ExportDecl(inner) => {
+                    if let Stmt::Function(f) = inner.as_ref() {
+                        if let Some(ref name) = f.name {
+                            compiler.emit_live_export(name, name)?;
+                        }
+                    }
+                }
+                Stmt::ExportDefaultDecl(inner) => {
+                    if let Stmt::Function(f) = inner.as_ref() {
+                        if let Some(ref name) = f.name {
+                            compiler.emit_live_export(name, "default")?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for stmt in &program.body {
+            compiler.compile_stmt(stmt, None)?;
+        }
+
+        compiler.cur_mut().proto.emit(Op::GetLocal(0)); // return exports namespace
         compiler.cur_mut().proto.emit(Op::Return);
 
         let proto = compiler.frames.pop().unwrap().proto;
@@ -273,11 +386,15 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Pass 1.5: Pre-declare function-local `let`/`const`/`class` names so hoisted nested
+        // Pass 1.5: Pre-declare function/module-local `let`/`const`/`class` names so hoisted nested
         // `function` declarations can capture sibling lexical variables as upvalues!
         if !(is_top_level && self.cur().is_script) {
             for stmt in stmts {
-                match stmt {
+                let effective = match stmt {
+                    Stmt::ExportDecl(inner) | Stmt::ExportDefaultDecl(inner) => inner.as_ref(),
+                    other => other,
+                };
+                match effective {
                     Stmt::VarDecl { kind, decls } if *kind != VarKind::Var => {
                         let mut lex_names = Vec::new();
                         for d in decls {
@@ -305,7 +422,11 @@ impl<'a> Compiler<'a> {
 
         // Pass 2: Hoist `function foo() {}` declarations so functions can be called before declaration!
         for stmt in stmts {
-            if let Stmt::Function(f) = stmt {
+            let effective = match stmt {
+                Stmt::ExportDecl(inner) | Stmt::ExportDefaultDecl(inner) => inner.as_ref(),
+                other => other,
+            };
+            if let Stmt::Function(f) = effective {
                 if let Some(ref name) = f.name {
                     let key = self.interner.intern(name);
                     if !(is_top_level && self.cur().is_script) && self.cur().resolve_local(key).is_none() {
@@ -394,7 +515,11 @@ impl<'a> Compiler<'a> {
             Stmt::VarDecl { kind, decls } => {
                 for decl in decls {
                     if let Some(ref init) = decl.init {
-                        self.compile_expr(init)?;
+                        let inferred = match &decl.pattern {
+                            Pattern::Ident(name) => Some(name.as_str()),
+                            _ => None,
+                        };
+                        self.compile_expr_named(init, inferred)?;
                     } else {
                         self.cur_mut().proto.emit(Op::Undefined);
                     }
@@ -873,7 +998,157 @@ impl<'a> Compiler<'a> {
                     });
                 }
             }
+            Stmt::Import { .. } => {
+                // Static import bindings are pre-linked at module entry in `compile_module`.
+            }
+            Stmt::ExportDecl(inner) => {
+                self.compile_stmt(inner, None)?;
+                match inner.as_ref() {
+                    Stmt::VarDecl { decls, .. } => {
+                        let mut names = Vec::new();
+                        for d in decls {
+                            collect_pattern_idents(&d.pattern, &mut names);
+                        }
+                        for name in names {
+                            self.emit_live_export(&name, &name)?;
+                        }
+                    }
+                    Stmt::Function(f) => {
+                        if let Some(ref name) = f.name {
+                            self.emit_live_export(name, name)?;
+                        }
+                    }
+                    Stmt::Class(cls) => {
+                        if let Some(ref name) = cls.name {
+                            self.emit_live_export(name, name)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Stmt::ExportDefaultExpr(expr) => {
+                self.cur_mut().proto.emit(Op::GetLocal(0)); // __kestrel_exports
+                self.compile_expr(expr)?;
+                let def_k = self.interner.well_known.default;
+                let ic = self.cur_mut().proto.alloc_ic();
+                self.cur_mut().proto.emit(Op::SetProp { key: def_k, ic });
+                self.cur_mut().proto.emit(Op::Pop);
+            }
+            Stmt::ExportDefaultDecl(inner) => match inner.as_ref() {
+                Stmt::Function(f) => {
+                    if let Some(ref name) = f.name {
+                        self.compile_stmt(inner, None)?;
+                        self.emit_live_export(name, "default")?;
+                    } else {
+                        self.cur_mut().proto.emit(Op::GetLocal(0));
+                        self.compile_function_expr(f)?;
+                        let def_k = self.interner.well_known.default;
+                        let ic = self.cur_mut().proto.alloc_ic();
+                        self.cur_mut().proto.emit(Op::SetProp { key: def_k, ic });
+                        self.cur_mut().proto.emit(Op::Pop);
+                    }
+                }
+                Stmt::Class(cls) => {
+                    if let Some(ref name) = cls.name {
+                        self.compile_stmt(inner, None)?;
+                        self.emit_live_export(name, "default")?;
+                    } else {
+                        self.cur_mut().proto.emit(Op::GetLocal(0));
+                        self.compile_class_expr(cls)?;
+                        let def_k = self.interner.well_known.default;
+                        let ic = self.cur_mut().proto.alloc_ic();
+                        self.cur_mut().proto.emit(Op::SetProp { key: def_k, ic });
+                        self.cur_mut().proto.emit(Op::Pop);
+                    }
+                }
+                _ => self.compile_stmt(inner, None)?,
+            },
+            Stmt::ExportNamed { specifiers, source } => {
+                if let Some(src) = source {
+                    let dep_key = self.module_dep_slots.get(src).copied().ok_or_else(|| {
+                        CompileError(format!("Unresolved re-export dependency '{src}'"))
+                    })?;
+                    for sp in specifiers {
+                        self.emit_reexport_getter(dep_key, &sp.local, &sp.exported)?;
+                    }
+                } else {
+                    for sp in specifiers {
+                        self.emit_live_export(&sp.local, &sp.exported)?;
+                    }
+                }
+            }
+            Stmt::ExportAll { exported, source } => {
+                let dep_key = self.module_dep_slots.get(source).copied().ok_or_else(|| {
+                    CompileError(format!("Unresolved export * dependency '{source}'"))
+                })?;
+                if let Some(ns_name) = exported {
+                    self.cur_mut().proto.emit(Op::GetLocal(0)); // __kestrel_exports
+                    if let VarRef::Local(slot) = self.resolve_var(dep_key) {
+                        self.cur_mut().proto.emit(Op::GetLocal(slot));
+                    } else {
+                        self.cur_mut().proto.emit(Op::Undefined);
+                    }
+                    let exp_k = self.interner.intern(ns_name);
+                    let ic = self.cur_mut().proto.alloc_ic();
+                    self.cur_mut().proto.emit(Op::SetProp { key: exp_k, ic });
+                    self.cur_mut().proto.emit(Op::Pop);
+                } else {
+                    self.cur_mut().proto.emit(Op::GetLocal(0)); // __kestrel_exports
+                    if let VarRef::Local(slot) = self.resolve_var(dep_key) {
+                        self.cur_mut().proto.emit(Op::GetLocal(slot));
+                    } else {
+                        self.cur_mut().proto.emit(Op::Undefined);
+                    }
+                    self.cur_mut().proto.emit(Op::ExportStar);
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// Emit a live getter closure `() => local_name` bound onto `__kestrel_exports[export_name]`.
+    fn emit_live_export(
+        &mut self,
+        local_name: &str,
+        export_name: &str,
+    ) -> Result<(), CompileError> {
+        let getter_fn = FunctionDecl {
+            name: None,
+            params: Vec::new(),
+            body: vec![Stmt::Return(Some(Expr::Ident(local_name.to_owned())))],
+            is_async: false,
+            is_arrow: true,
+        };
+        self.cur_mut().proto.emit(Op::GetLocal(0)); // __kestrel_exports
+        self.compile_function_expr(&getter_fn)?;
+        let exp_key = self.interner.intern(export_name);
+        self.cur_mut().proto.emit(Op::ExportLiveBinding(exp_key));
+        Ok(())
+    }
+
+    /// Emit a live forwarding getter `() => dep_ns[imported_name]` bound onto `__kestrel_exports[export_name]`.
+    fn emit_reexport_getter(
+        &mut self,
+        dep_slot_key: KeyId,
+        imported_name: &str,
+        export_name: &str,
+    ) -> Result<(), CompileError> {
+        let dep_var_name = self.interner.resolve(dep_slot_key).to_owned();
+        let getter_fn = FunctionDecl {
+            name: None,
+            params: Vec::new(),
+            body: vec![Stmt::Return(Some(Expr::Member {
+                object: Box::new(Expr::Ident(dep_var_name)),
+                property: imported_name.to_owned(),
+                optional: false,
+            }))],
+            is_async: false,
+            is_arrow: true,
+        };
+        self.cur_mut().proto.emit(Op::GetLocal(0)); // __kestrel_exports
+        self.compile_function_expr(&getter_fn)?;
+        let exp_key = self.interner.intern(export_name);
+        self.cur_mut().proto.emit(Op::ExportLiveBinding(exp_key));
         Ok(())
     }
 
@@ -1060,11 +1335,28 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_function_expr(&mut self, func: &FunctionDecl) -> Result<(), CompileError> {
-        let fn_name = self
-            .interner
-            .intern(func.name.as_deref().unwrap_or("<anonymous>"));
+        self.compile_function_expr_named(func, None)
+    }
+
+    fn compile_function_expr_named(
+        &mut self,
+        func: &FunctionDecl,
+        inferred_name: Option<&str>,
+    ) -> Result<(), CompileError> {
+        let effective_name = func
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(inferred_name)
+            .unwrap_or("");
+        let fn_name = self.interner.intern(effective_name);
         let mut child = FnCompiler::new(fn_name, false, func.is_arrow, func.is_async);
         child.proto.strict = self.cur().proto.strict;
+        if let Some(Stmt::Expr(Expr::String(s))) = func.body.first() {
+            if s == "use strict" {
+                child.proto.strict = true;
+            }
+        }
         let has_rest = func.params.last().is_some_and(|p| p.rest);
         let fixed_params = if has_rest {
             func.params.len() - 1
@@ -1130,6 +1422,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_class_expr(&mut self, cls: &ClassDecl) -> Result<(), CompileError> {
+        self.compile_class_expr_named(cls, None)
+    }
+
+    fn compile_class_expr_named(
+        &mut self,
+        cls: &ClassDecl,
+        inferred_name: Option<&str>,
+    ) -> Result<(), CompileError> {
         // Compile constructor (injecting instance field initializers at top of constructor body).
         let ctor_method = cls
             .methods
@@ -1166,11 +1466,16 @@ impl<'a> Compiler<'a> {
             })
             .collect();
 
+        let effective_cls_name = cls
+            .name
+            .clone()
+            .or_else(|| inferred_name.map(str::to_owned));
+
         let ctor_decl = if let Some(m) = ctor_method {
             let mut body = instance_field_stmts;
             body.extend(m.func.body.clone());
             FunctionDecl {
-                name: cls.name.clone(),
+                name: effective_cls_name,
                 params: m.func.params.clone(),
                 body,
                 is_async: false,
@@ -1187,7 +1492,7 @@ impl<'a> Compiler<'a> {
             }
             body.extend(instance_field_stmts);
             FunctionDecl {
-                name: cls.name.clone(),
+                name: effective_cls_name,
                 params: Vec::new(),
                 body,
                 is_async: false,
@@ -1203,7 +1508,7 @@ impl<'a> Compiler<'a> {
         // Stack: `[super_cls?], ctor` -> `SetupClass` sets up `ctor.prototype` & inheritance, leaves `ctor` on stack.
         self.cur_mut().proto.emit(Op::SetupClass { has_super });
 
-        // Attach prototype methods & static methods/fields.
+        // Attach prototype methods & static methods/fields (non-enumerable per ES2024).
         let proto_key = self.interner.well_known.prototype;
         for m in &cls.methods {
             if !m.is_static && m.kind == MethodKind::Constructor {
@@ -1214,13 +1519,31 @@ impl<'a> Compiler<'a> {
                 let ic = self.cur_mut().proto.alloc_ic();
                 self.cur_mut().proto.emit(Op::GetProp { key: proto_key, ic });
             }
-            self.compile_function_expr(&m.func)?;
+            let method_name: Option<String> = match (&m.key, m.kind) {
+                (PropKey::Ident(s) | PropKey::String(s), MethodKind::Get) => {
+                    Some(format!("get {s}"))
+                }
+                (PropKey::Ident(s) | PropKey::String(s), MethodKind::Set) => {
+                    Some(format!("set {s}"))
+                }
+                (PropKey::Ident(s) | PropKey::String(s), _) => Some(s.clone()),
+                (PropKey::Number(n), MethodKind::Get) => {
+                    Some(format!("get {}", crate::value::format_js_number(*n)))
+                }
+                (PropKey::Number(n), MethodKind::Set) => {
+                    Some(format!("set {}", crate::value::format_js_number(*n)))
+                }
+                (PropKey::Number(n), _) => Some(crate::value::format_js_number(*n)),
+                (PropKey::Computed(_), _) => None,
+            };
+            self.compile_function_expr_named(&m.func, method_name.as_deref())?;
             match (&m.key, m.kind) {
                 (PropKey::Ident(s) | PropKey::String(s), MethodKind::Get) => {
                     let k = self.interner.intern(s);
                     self.cur_mut().proto.emit(Op::DefineAccessorProp {
                         key: k,
                         is_getter: true,
+                        enumerable: false,
                     });
                 }
                 (PropKey::Ident(s) | PropKey::String(s), MethodKind::Set) => {
@@ -1228,15 +1551,54 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().proto.emit(Op::DefineAccessorProp {
                         key: k,
                         is_getter: false,
+                        enumerable: false,
                     });
                 }
                 (PropKey::Ident(s) | PropKey::String(s), _) => {
                     let k = self.interner.intern(s);
-                    self.cur_mut().proto.emit(Op::DefineDataProp(k));
+                    self.cur_mut().proto.emit(Op::DefineMethodProp(k));
+                }
+                (PropKey::Number(n), MethodKind::Get) => {
+                    let k = self.interner.intern(&crate::value::format_js_number(*n));
+                    self.cur_mut().proto.emit(Op::DefineAccessorProp {
+                        key: k,
+                        is_getter: true,
+                        enumerable: false,
+                    });
+                }
+                (PropKey::Number(n), MethodKind::Set) => {
+                    let k = self.interner.intern(&crate::value::format_js_number(*n));
+                    self.cur_mut().proto.emit(Op::DefineAccessorProp {
+                        key: k,
+                        is_getter: false,
+                        enumerable: false,
+                    });
                 }
                 (PropKey::Number(n), _) => {
                     let k = self.interner.intern(&crate::value::format_js_number(*n));
-                    self.cur_mut().proto.emit(Op::DefineDataProp(k));
+                    self.cur_mut().proto.emit(Op::DefineMethodProp(k));
+                }
+                (PropKey::Computed(e), MethodKind::Get) => {
+                    let fn_slot = self.cur_mut().alloc_temp_slot();
+                    self.cur_mut().proto.emit(Op::SetLocal(fn_slot));
+                    self.cur_mut().proto.emit(Op::Pop);
+                    self.compile_expr(e)?;
+                    self.cur_mut().proto.emit(Op::GetLocal(fn_slot));
+                    self.cur_mut().proto.emit(Op::DefineComputedAccessor {
+                        is_getter: true,
+                        enumerable: false,
+                    });
+                }
+                (PropKey::Computed(e), MethodKind::Set) => {
+                    let fn_slot = self.cur_mut().alloc_temp_slot();
+                    self.cur_mut().proto.emit(Op::SetLocal(fn_slot));
+                    self.cur_mut().proto.emit(Op::Pop);
+                    self.compile_expr(e)?;
+                    self.cur_mut().proto.emit(Op::GetLocal(fn_slot));
+                    self.cur_mut().proto.emit(Op::DefineComputedAccessor {
+                        is_getter: false,
+                        enumerable: false,
+                    });
                 }
                 (PropKey::Computed(e), _) => {
                     let fn_slot = self.cur_mut().alloc_temp_slot();
@@ -1244,7 +1606,7 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().proto.emit(Op::Pop);
                     self.compile_expr(e)?;
                     self.cur_mut().proto.emit(Op::GetLocal(fn_slot));
-                    self.cur_mut().proto.emit(Op::DefineComputedProp);
+                    self.cur_mut().proto.emit(Op::DefineComputedMethodProp);
                 }
             }
             self.cur_mut().proto.emit(Op::Pop); // pop target (ctor or ctor.prototype)
@@ -1279,6 +1641,18 @@ impl<'a> Compiler<'a> {
         }
 
         Ok(())
+    }
+
+    fn compile_expr_named(
+        &mut self,
+        expr: &Expr,
+        inferred_name: Option<&str>,
+    ) -> Result<(), CompileError> {
+        match expr {
+            Expr::Function(f) => self.compile_function_expr_named(f, inferred_name),
+            Expr::Class(c) => self.compile_class_expr_named(c, inferred_name),
+            _ => self.compile_expr(expr),
+        }
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
@@ -1341,7 +1715,28 @@ impl<'a> Compiler<'a> {
                         self.cur_mut().proto.emit(Op::GetUpvalue(uv));
                     }
                     VarRef::Global(k) => {
-                        self.cur_mut().proto.emit(Op::GetGlobal(k));
+                        if let Some((dep_slot_key, imported_key)) =
+                            self.module_imports.get(&k).copied()
+                        {
+                            match self.resolve_var(dep_slot_key) {
+                                VarRef::Local(slot) => {
+                                    self.cur_mut().proto.emit(Op::GetLocal(slot));
+                                }
+                                VarRef::Upvalue(uv) => {
+                                    self.cur_mut().proto.emit(Op::GetUpvalue(uv));
+                                }
+                                VarRef::Global(gk) => {
+                                    self.cur_mut().proto.emit(Op::GetGlobal(gk));
+                                }
+                            }
+                            let ic = self.cur_mut().proto.alloc_ic();
+                            self.cur_mut().proto.emit(Op::GetProp {
+                                key: imported_key,
+                                ic,
+                            });
+                        } else {
+                            self.cur_mut().proto.emit(Op::GetGlobal(k));
+                        }
                     }
                 }
             }
@@ -1385,12 +1780,13 @@ impl<'a> Compiler<'a> {
                         ObjProp::Property { key, value } => match key {
                             PropKey::Ident(s) | PropKey::String(s) => {
                                 let k = self.interner.intern(s);
-                                self.compile_expr(value)?;
+                                self.compile_expr_named(value, Some(s))?;
                                 self.cur_mut().proto.emit(Op::DefineDataProp(k));
                             }
                             PropKey::Number(n) => {
-                                let k = self.interner.intern(&crate::value::format_js_number(*n));
-                                self.compile_expr(value)?;
+                                let ns = crate::value::format_js_number(*n);
+                                let k = self.interner.intern(&ns);
+                                self.compile_expr_named(value, Some(&ns))?;
                                 self.cur_mut().proto.emit(Op::DefineDataProp(k));
                             }
                             PropKey::Computed(ke) => {
@@ -1399,42 +1795,68 @@ impl<'a> Compiler<'a> {
                                 self.cur_mut().proto.emit(Op::DefineComputedProp);
                             }
                         },
-                        ObjProp::Getter { key, func } => {
-                            let k = match key {
-                                PropKey::Ident(s) | PropKey::String(s) => self.interner.intern(s),
-                                PropKey::Number(n) => {
-                                    self.interner.intern(&crate::value::format_js_number(*n))
-                                }
-                                PropKey::Computed(_) => {
-                                    return Err(CompileError(
-                                        "Computed getter keys not yet supported".into(),
-                                    ));
-                                }
-                            };
-                            self.compile_function_expr(func)?;
-                            self.cur_mut().proto.emit(Op::DefineAccessorProp {
-                                key: k,
-                                is_getter: true,
-                            });
-                        }
-                        ObjProp::Setter { key, func } => {
-                            let k = match key {
-                                PropKey::Ident(s) | PropKey::String(s) => self.interner.intern(s),
-                                PropKey::Number(n) => {
-                                    self.interner.intern(&crate::value::format_js_number(*n))
-                                }
-                                PropKey::Computed(_) => {
-                                    return Err(CompileError(
-                                        "Computed setter keys not yet supported".into(),
-                                    ));
-                                }
-                            };
-                            self.compile_function_expr(func)?;
-                            self.cur_mut().proto.emit(Op::DefineAccessorProp {
-                                key: k,
-                                is_getter: false,
-                            });
-                        }
+                        ObjProp::Getter { key, func } => match key {
+                            PropKey::Ident(s) | PropKey::String(s) => {
+                                let k = self.interner.intern(s);
+                                let gname = format!("get {s}");
+                                self.compile_function_expr_named(func, Some(&gname))?;
+                                self.cur_mut().proto.emit(Op::DefineAccessorProp {
+                                    key: k,
+                                    is_getter: true,
+                                    enumerable: true,
+                                });
+                            }
+                            PropKey::Number(n) => {
+                                let ns = crate::value::format_js_number(*n);
+                                let k = self.interner.intern(&ns);
+                                let gname = format!("get {ns}");
+                                self.compile_function_expr_named(func, Some(&gname))?;
+                                self.cur_mut().proto.emit(Op::DefineAccessorProp {
+                                    key: k,
+                                    is_getter: true,
+                                    enumerable: true,
+                                });
+                            }
+                            PropKey::Computed(ke) => {
+                                self.compile_expr(ke)?;
+                                self.compile_function_expr(func)?;
+                                self.cur_mut().proto.emit(Op::DefineComputedAccessor {
+                                    is_getter: true,
+                                    enumerable: true,
+                                });
+                            }
+                        },
+                        ObjProp::Setter { key, func } => match key {
+                            PropKey::Ident(s) | PropKey::String(s) => {
+                                let k = self.interner.intern(s);
+                                let sname = format!("set {s}");
+                                self.compile_function_expr_named(func, Some(&sname))?;
+                                self.cur_mut().proto.emit(Op::DefineAccessorProp {
+                                    key: k,
+                                    is_getter: false,
+                                    enumerable: true,
+                                });
+                            }
+                            PropKey::Number(n) => {
+                                let ns = crate::value::format_js_number(*n);
+                                let k = self.interner.intern(&ns);
+                                let sname = format!("set {ns}");
+                                self.compile_function_expr_named(func, Some(&sname))?;
+                                self.cur_mut().proto.emit(Op::DefineAccessorProp {
+                                    key: k,
+                                    is_getter: false,
+                                    enumerable: true,
+                                });
+                            }
+                            PropKey::Computed(ke) => {
+                                self.compile_expr(ke)?;
+                                self.compile_function_expr(func)?;
+                                self.cur_mut().proto.emit(Op::DefineComputedAccessor {
+                                    is_getter: false,
+                                    enumerable: true,
+                                });
+                            }
+                        },
                         ObjProp::Spread(e) => {
                             self.compile_expr(e)?;
                             self.cur_mut().proto.emit(Op::ObjectSpread);
@@ -1456,7 +1878,28 @@ impl<'a> Compiler<'a> {
                                 self.cur_mut().proto.emit(Op::GetUpvalue(uv));
                             }
                             VarRef::Global(k) => {
-                                self.cur_mut().proto.emit(Op::GetGlobalTypeof(k));
+                                if let Some((dep_slot_key, imported_key)) =
+                                    self.module_imports.get(&k).copied()
+                                {
+                                    match self.resolve_var(dep_slot_key) {
+                                        VarRef::Local(slot) => {
+                                            self.cur_mut().proto.emit(Op::GetLocal(slot));
+                                        }
+                                        VarRef::Upvalue(uv) => {
+                                            self.cur_mut().proto.emit(Op::GetUpvalue(uv));
+                                        }
+                                        VarRef::Global(gk) => {
+                                            self.cur_mut().proto.emit(Op::GetGlobal(gk));
+                                        }
+                                    }
+                                    let ic = self.cur_mut().proto.alloc_ic();
+                                    self.cur_mut().proto.emit(Op::GetProp {
+                                        key: imported_key,
+                                        ic,
+                                    });
+                                } else {
+                                    self.cur_mut().proto.emit(Op::GetGlobalTypeof(k));
+                                }
                             }
                         }
                     } else {
@@ -1632,6 +2075,13 @@ impl<'a> Compiler<'a> {
             Expr::Await(inner) => {
                 self.compile_expr(inner)?;
                 self.cur_mut().proto.emit(Op::Await);
+            }
+            Expr::DynamicImport(spec) => {
+                self.compile_expr(spec)?;
+                self.cur_mut().proto.emit(Op::DynamicImport);
+            }
+            Expr::ImportMeta => {
+                self.cur_mut().proto.emit(Op::ImportMeta);
             }
         }
         Ok(())
@@ -1838,6 +2288,14 @@ impl<'a> Compiler<'a> {
             Expr::Ident(name) => {
                 let key = self.interner.intern(name);
                 let var = self.resolve_var(key);
+                if matches!(var, VarRef::Global(k) if self.module_imports.contains_key(&k)) {
+                    let te_k = self.interner.intern("TypeError");
+                    self.cur_mut().proto.emit(Op::GetGlobal(te_k));
+                    self.emit_string_const("Assignment to constant variable.")?;
+                    self.cur_mut().proto.emit(Op::Construct(1));
+                    self.cur_mut().proto.emit(Op::Throw);
+                    return Ok(());
+                }
                 if let Some(bin) = compound_op {
                     match var {
                         VarRef::Local(slot) => self.cur_mut().proto.emit(Op::GetLocal(slot)),
@@ -1906,10 +2364,24 @@ impl<'a> Compiler<'a> {
             Pattern::Ident(name) => {
                 let key = self.interner.intern(name);
                 match self.resolve_var(key) {
-                    VarRef::Local(slot) => self.cur_mut().proto.emit(Op::SetLocal(slot)),
-                    VarRef::Upvalue(uv) => self.cur_mut().proto.emit(Op::SetUpvalue(uv)),
-                    VarRef::Global(k) => self.cur_mut().proto.emit(Op::SetGlobal(k)),
-                };
+                    VarRef::Local(slot) => {
+                        self.cur_mut().proto.emit(Op::SetLocal(slot));
+                    }
+                    VarRef::Upvalue(uv) => {
+                        self.cur_mut().proto.emit(Op::SetUpvalue(uv));
+                    }
+                    VarRef::Global(k) => {
+                        if self.module_imports.contains_key(&k) {
+                            let te_k = self.interner.intern("TypeError");
+                            self.cur_mut().proto.emit(Op::GetGlobal(te_k));
+                            self.emit_string_const("Assignment to constant variable.")?;
+                            self.cur_mut().proto.emit(Op::Construct(1));
+                            self.cur_mut().proto.emit(Op::Throw);
+                        } else {
+                            self.cur_mut().proto.emit(Op::SetGlobal(k));
+                        }
+                    }
+                }
             }
             Pattern::Assign { left, default } => {
                 let skip = self.cur_mut().emit_jump(Op::JumpIfNotUndefined(0));
@@ -1974,6 +2446,14 @@ impl<'a> Compiler<'a> {
             Expr::Ident(name) => {
                 let key = self.interner.intern(name);
                 let var = self.resolve_var(key);
+                if matches!(var, VarRef::Global(k) if self.module_imports.contains_key(&k)) {
+                    let te_k = self.interner.intern("TypeError");
+                    self.cur_mut().proto.emit(Op::GetGlobal(te_k));
+                    self.emit_string_const("Assignment to constant variable.")?;
+                    self.cur_mut().proto.emit(Op::Construct(1));
+                    self.cur_mut().proto.emit(Op::Throw);
+                    return Ok(());
+                }
                 match var {
                     VarRef::Local(slot) => self.cur_mut().proto.emit(Op::GetLocal(slot)),
                     VarRef::Upvalue(uv) => self.cur_mut().proto.emit(Op::GetUpvalue(uv)),
@@ -2118,6 +2598,9 @@ fn collect_var_names(stmts: &[Stmt], out: &mut Vec<String>) {
                 if let Some(fb) = finally_block {
                     collect_var_names(fb, out);
                 }
+            }
+            Stmt::ExportDecl(inner) => {
+                collect_var_names(&[*inner.clone()], out);
             }
             _ => {}
         }

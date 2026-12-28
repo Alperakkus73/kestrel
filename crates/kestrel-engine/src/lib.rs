@@ -13,6 +13,7 @@ pub mod kestrel_js_bridge;
 pub mod layout;
 pub mod paint;
 pub mod templates;
+mod web_apis;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,10 +25,11 @@ pub use css::{
 };
 pub use dom::{
     resolve_url, ArenaDom, DomAttr, DomNode, ElementData, ExtractedImage, ExtractedScript,
-    ExtractedStylesheets, Html5TreeSink, NodeId, NodeKind,
+    ExtractedScriptEntry, ExtractedStylesheets, Html5TreeSink, NodeId, NodeKind,
 };
 pub use js::{
-    ConsoleLevel, ConsoleMessage, JsConfig, JsEngineKind, JsExecReport, JsPageHandle, JsRuntime,
+    ConsoleLevel, ConsoleMessage, FetchHandler, FetchRequest, FetchResponse, JsConfig,
+    JsEngineKind, JsExecReport, JsPageHandle, JsRuntime, ScriptUnit,
 };
 pub use kestrel_types::{
     Color, DisplayCommand, DisplayList, KestrelError, KestrelResult, PageMetrics, Rect,
@@ -184,17 +186,37 @@ impl BrowserEngine {
     ) -> EnginePage {
         let base_url = dom.effective_base_url(url);
 
-        // Assemble scripts in document order (interleaving inline and supplied external scripts).
-        let mut scripts_to_run: Vec<String> = Vec::new();
+        // Assemble scripts in document order, preserving `<script type="module">` metadata.
+        let mut scripts_to_run: Vec<ScriptUnit> = Vec::new();
         if self.config.enable_js {
             let mut ext_iter = external_scripts.iter();
-            for entry in dom.extract_scripts() {
-                match entry {
-                    ExtractedScript::Inline(code) => scripts_to_run.push(code),
-                    ExtractedScript::External { .. } => {
+            let mut inline_mod_idx = 0usize;
+            for entry in dom.extract_scripts_detailed() {
+                match entry.script {
+                    ExtractedScript::Inline(code) => {
+                        if entry.is_module {
+                            inline_mod_idx += 1;
+                            let spec = format!("{base_url}#module-{inline_mod_idx}");
+                            scripts_to_run.push(ScriptUnit::Module {
+                                specifier: spec,
+                                source: code,
+                            });
+                        } else {
+                            scripts_to_run.push(ScriptUnit::Classic(code));
+                        }
+                    }
+                    ExtractedScript::External { src, .. } => {
                         if let Some(code) = ext_iter.next() {
                             if !code.trim().is_empty() {
-                                scripts_to_run.push((*code).to_owned());
+                                if entry.is_module {
+                                    let resolved = resolve_url(&base_url, &src);
+                                    scripts_to_run.push(ScriptUnit::Module {
+                                        specifier: resolved,
+                                        source: (*code).to_owned(),
+                                    });
+                                } else {
+                                    scripts_to_run.push(ScriptUnit::Classic((*code).to_owned()));
+                                }
                             }
                         }
                     }
@@ -202,12 +224,12 @@ impl BrowserEngine {
             }
             for remaining in ext_iter {
                 if !remaining.trim().is_empty() {
-                    scripts_to_run.push((*remaining).to_owned());
+                    scripts_to_run.push(ScriptUnit::Classic((*remaining).to_owned()));
                 }
             }
         }
 
-        // Only allocate a Boa JS context if this page actually has scripts to execute!
+        // Only allocate a JS context if this page actually has scripts to execute!
         let mut js_handle: Option<JsPageHandle> = None;
         let mut console_logs = Vec::new();
         let mut js_errors = Vec::new();
@@ -216,7 +238,7 @@ impl BrowserEngine {
 
         if self.config.enable_js && !scripts_to_run.is_empty() {
             let handle = JsPageHandle::create(url, viewport, self.config.js.clone());
-            let report = handle.eval_scripts(&mut dom, scripts_to_run);
+            let report = handle.eval_script_units(&mut dom, scripts_to_run);
             js_ms = report.elapsed_ms;
             console_logs = report.console_logs;
             js_errors = report.errors;

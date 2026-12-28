@@ -45,6 +45,11 @@ pub struct WellKnownKeys {
     pub infinity: KeyId,
     pub default: KeyId,
     pub symbol_iterator: KeyId,
+    pub symbol_to_string_tag: KeyId,
+    pub byte_length: KeyId,
+    pub byte_offset: KeyId,
+    pub buffer: KeyId,
+    pub bytes_per_element: KeyId,
 }
 
 /// Arena-backed string interner mapping `&str` <-> `KeyId(u32)`.
@@ -109,6 +114,11 @@ impl StringInterner {
             infinity: intern_init("Infinity"),
             default: intern_init("default"),
             symbol_iterator: intern_init("@@iterator"),
+            symbol_to_string_tag: intern_init("@@toStringTag"),
+            byte_length: intern_init("byteLength"),
+            byte_offset: intern_init("byteOffset"),
+            buffer: intern_init("buffer"),
+            bytes_per_element: intern_init("BYTES_PER_ELEMENT"),
         };
 
         Self {

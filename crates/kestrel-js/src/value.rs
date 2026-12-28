@@ -287,6 +287,20 @@ impl JsValue {
     }
 }
 
+/// ECMAScript `SameValueZero` (`NaN == NaN`, `-0 == +0`).
+#[inline]
+pub fn same_value_zero(a: JsValue, b: JsValue) -> bool {
+    if a.is_number() && b.is_number() {
+        let na = a.as_f64().unwrap_or(f64::NAN);
+        let nb = b.as_f64().unwrap_or(f64::NAN);
+        if na.is_nan() && nb.is_nan() {
+            return true;
+        }
+        return na == nb;
+    }
+    a.0 == b.0
+}
+
 /// Convert an ECMAScript number to a canonical string per ES2024 `Number::toString(x, 10)`.
 pub fn format_js_number(n: f64) -> String {
     if n.is_nan() {

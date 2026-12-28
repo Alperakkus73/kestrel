@@ -27,12 +27,27 @@ impl From<LexError> for ParseError {
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    is_module: bool,
 }
 
 impl Parser {
     pub fn parse(source: &str) -> Result<Program, ParseError> {
         let tokens = Lexer::tokenize_all(source)?;
-        let mut p = Self { tokens, pos: 0 };
+        let mut p = Self {
+            tokens,
+            pos: 0,
+            is_module: false,
+        };
+        p.parse_program()
+    }
+
+    pub fn parse_module(source: &str) -> Result<Program, ParseError> {
+        let tokens = Lexer::tokenize_all(source)?;
+        let mut p = Self {
+            tokens,
+            pos: 0,
+            is_module: true,
+        };
         p.parse_program()
     }
 
@@ -177,10 +192,11 @@ impl Parser {
         while !matches!(self.peek_kind(), TokenKind::Eof) {
             body.push(self.parse_stmt()?);
         }
-        let strict = matches!(
-            body.first(),
-            Some(Stmt::Expr(Expr::String(s))) if s == "use strict"
-        );
+        let strict = self.is_module
+            || matches!(
+                body.first(),
+                Some(Stmt::Expr(Expr::String(s))) if s == "use strict"
+            );
         Ok(Program { body, strict })
     }
 
@@ -227,19 +243,195 @@ impl Parser {
                 let body = Box::new(self.parse_stmt()?);
                 Ok(Stmt::Labeled { label, body })
             }
-            // Tolerate simple `export` prefix on web scripts
-            TokenKind::Export => {
-                self.advance();
-                if matches!(self.peek_kind(), TokenKind::Default) {
-                    self.advance();
-                }
-                self.parse_stmt()
+            // ES2024 static `import` declaration (excluding `import(...)` and `import.meta`)
+            TokenKind::Import if !matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Dot) => {
+                self.parse_import_stmt()
             }
+            // ES2024 `export` declaration
+            TokenKind::Export => self.parse_export_stmt(),
             _ => {
                 let expr = self.parse_expr()?;
                 self.consume_semi()?;
                 Ok(Stmt::Expr(expr))
             }
+        }
+    }
+
+    fn expect_string_literal(&mut self) -> Result<String, ParseError> {
+        match self.advance().kind {
+            TokenKind::String(s) => Ok(s),
+            other => Err(self.err(format!("Expected module specifier string, found {other:?}"))),
+        }
+    }
+
+    fn parse_import_stmt(&mut self) -> Result<Stmt, ParseError> {
+        if !self.is_module {
+            return Err(self.err("Cannot use import statement outside a module"));
+        }
+        self.advance(); // 'import'
+        // Side-effect import: `import "mod";`
+        if matches!(self.peek_kind(), TokenKind::String(_)) {
+            let source = self.expect_string_literal()?;
+            self.consume_semi()?;
+            return Ok(Stmt::Import {
+                specifiers: Vec::new(),
+                source,
+            });
+        }
+
+        let mut specifiers = Vec::new();
+        // Optional default binding: `import foo from "mod"` or `import foo, { ... } from "mod"`
+        if !matches!(self.peek_kind(), TokenKind::Star | TokenKind::LBrace) {
+            let local = self.expect_binding_ident()?;
+            specifiers.push(ImportSpecifier::Default(local));
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.advance();
+            }
+        }
+
+        // Namespace import: `* as ns`
+        if matches!(self.peek_kind(), TokenKind::Star) {
+            self.advance();
+            self.expect(&TokenKind::As)?;
+            let local = self.expect_binding_ident()?;
+            specifiers.push(ImportSpecifier::Namespace(local));
+        } else if matches!(self.peek_kind(), TokenKind::LBrace) {
+            // Named imports: `{ a, b as c, default as d }`
+            self.advance(); // '{'
+            while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                let imported = if matches!(self.peek_kind(), TokenKind::String(_)) {
+                    self.expect_string_literal()?
+                } else {
+                    self.expect_ident_name()?
+                };
+                let local = if matches!(self.peek_kind(), TokenKind::As) {
+                    self.advance();
+                    self.expect_binding_ident()?
+                } else {
+                    imported.clone()
+                };
+                specifiers.push(ImportSpecifier::Named { imported, local });
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+        }
+
+        self.expect(&TokenKind::From)?;
+        let source = self.expect_string_literal()?;
+        self.consume_semi()?;
+        Ok(Stmt::Import { specifiers, source })
+    }
+
+    fn parse_export_stmt(&mut self) -> Result<Stmt, ParseError> {
+        if !self.is_module {
+            return Err(self.err("Cannot use export statement outside a module"));
+        }
+        self.advance(); // 'export'
+        match self.peek_kind() {
+            // `export default ...`
+            TokenKind::Default => {
+                self.advance();
+                if matches!(self.peek_kind(), TokenKind::Function) {
+                    let func = self.parse_function_decl(false, false)?;
+                    Ok(Stmt::ExportDefaultDecl(Box::new(Stmt::Function(func))))
+                } else if matches!(self.peek_kind(), TokenKind::Async)
+                    && matches!(self.peek_at(1), TokenKind::Function)
+                    && !self.tokens.get(self.pos + 1).is_some_and(|t| t.had_newline)
+                {
+                    self.advance();
+                    let func = self.parse_function_decl(true, false)?;
+                    Ok(Stmt::ExportDefaultDecl(Box::new(Stmt::Function(func))))
+                } else if matches!(self.peek_kind(), TokenKind::Class) {
+                    let cls = self.parse_class(false)?;
+                    Ok(Stmt::ExportDefaultDecl(Box::new(Stmt::Class(cls))))
+                } else {
+                    let expr = self.parse_assignment_expr(true)?;
+                    self.consume_semi()?;
+                    Ok(Stmt::ExportDefaultExpr(expr))
+                }
+            }
+            // `export * [as ns] from "mod";`
+            TokenKind::Star => {
+                self.advance();
+                let exported = if matches!(self.peek_kind(), TokenKind::As) {
+                    self.advance();
+                    Some(self.expect_ident_name()?)
+                } else {
+                    None
+                };
+                self.expect(&TokenKind::From)?;
+                let source = self.expect_string_literal()?;
+                self.consume_semi()?;
+                Ok(Stmt::ExportAll { exported, source })
+            }
+            // `export { a, b as c } [from "mod"];`
+            TokenKind::LBrace => {
+                self.advance(); // '{'
+                let mut specifiers = Vec::new();
+                while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                    let local = if matches!(self.peek_kind(), TokenKind::String(_)) {
+                        self.expect_string_literal()?
+                    } else {
+                        self.expect_ident_name()?
+                    };
+                    let exported = if matches!(self.peek_kind(), TokenKind::As) {
+                        self.advance();
+                        if matches!(self.peek_kind(), TokenKind::String(_)) {
+                            self.expect_string_literal()?
+                        } else {
+                            self.expect_ident_name()?
+                        }
+                    } else {
+                        local.clone()
+                    };
+                    specifiers.push(ExportSpecifier { local, exported });
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace)?;
+                let source = if matches!(self.peek_kind(), TokenKind::From) {
+                    self.advance();
+                    Some(self.expect_string_literal()?)
+                } else {
+                    None
+                };
+                self.consume_semi()?;
+                Ok(Stmt::ExportNamed { specifiers, source })
+            }
+            // `export const/let/var/function/async function/class ...`
+            TokenKind::Var | TokenKind::Let | TokenKind::Const => {
+                let kind = match self.peek_kind() {
+                    TokenKind::Var => VarKind::Var,
+                    TokenKind::Let => VarKind::Let,
+                    _ => VarKind::Const,
+                };
+                let decl = self.parse_var_stmt(kind)?;
+                Ok(Stmt::ExportDecl(Box::new(decl)))
+            }
+            TokenKind::Function => {
+                let func = self.parse_function_decl(false, true)?;
+                Ok(Stmt::ExportDecl(Box::new(Stmt::Function(func))))
+            }
+            TokenKind::Async
+                if matches!(self.peek_at(1), TokenKind::Function)
+                    && !self.tokens.get(self.pos + 1).is_some_and(|t| t.had_newline) =>
+            {
+                self.advance();
+                let func = self.parse_function_decl(true, true)?;
+                Ok(Stmt::ExportDecl(Box::new(Stmt::Function(func))))
+            }
+            TokenKind::Class => {
+                let cls = self.parse_class(true)?;
+                Ok(Stmt::ExportDecl(Box::new(Stmt::Class(cls))))
+            }
+            other => Err(self.err(format!("Unexpected token {other:?} after 'export'"))),
         }
     }
 
@@ -1382,6 +1574,35 @@ impl Parser {
                 let expr = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 Ok(expr)
+            }
+            TokenKind::Import if matches!(self.peek_at(1), TokenKind::LParen) => {
+                self.advance(); // 'import'
+                self.advance(); // '('
+                let spec = self.parse_assignment_expr(true)?;
+                // Allow optional trailing comma or import attributes second arg
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                    if !matches!(self.peek_kind(), TokenKind::RParen) {
+                        let _ = self.parse_assignment_expr(true)?;
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.advance();
+                        }
+                    }
+                }
+                self.expect(&TokenKind::RParen)?;
+                Ok(Expr::DynamicImport(Box::new(spec)))
+            }
+            TokenKind::Import if matches!(self.peek_at(1), TokenKind::Dot) => {
+                if !self.is_module {
+                    return Err(self.err("'import.meta' is only valid inside an ES module"));
+                }
+                self.advance(); // 'import'
+                self.advance(); // '.'
+                let prop = self.expect_ident_name()?;
+                if prop != "meta" {
+                    return Err(self.err(format!("Unexpected meta property 'import.{prop}'")));
+                }
+                Ok(Expr::ImportMeta)
             }
             TokenKind::LBracket => self.parse_array_literal(),
             TokenKind::LBrace => self.parse_object_literal(),

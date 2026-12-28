@@ -27,6 +27,15 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
         engine.define_own_data(math, k, JsValue::from_f64(val), PropFlags::DATA_READONLY);
     }
 
+    let tag_k = engine.interner.well_known.symbol_to_string_tag;
+    let math_tag = engine.alloc_string_val("Math".to_owned())?;
+    engine.define_own_data(
+        math,
+        tag_k,
+        math_tag,
+        PropFlags::from_bits(PropFlags::CONFIGURABLE),
+    );
+
     engine.define_method(math, "abs", 1, |e, _, a, _| {
         Ok(JsValue::from_f64(e.to_number(arg0(a)).abs()))
     })?;
@@ -40,6 +49,8 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
         let n = e.to_number(arg0(a));
         let r = if n.is_nan() || n.is_infinite() || n == 0.0 {
             n
+        } else if (-0.5..0.0).contains(&n) {
+            -0.0
         } else {
             (n + 0.5).floor()
         };
@@ -66,9 +77,18 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
         Ok(JsValue::from_f64(e.to_number(arg0(a)).cbrt()))
     })?;
     engine.define_method(math, "pow", 2, |e, _, a, _| {
-        Ok(JsValue::from_f64(
-            e.to_number(arg0(a)).powf(e.to_number(arg_at(a, 1))),
-        ))
+        let base = e.to_number(arg0(a));
+        let exp = e.to_number(arg_at(a, 1));
+        let r = if exp.is_nan() {
+            f64::NAN
+        } else if exp == 0.0 {
+            1.0
+        } else if base.abs() == 1.0 && exp.is_infinite() {
+            f64::NAN
+        } else {
+            base.powf(exp)
+        };
+        Ok(JsValue::from_f64(r))
     })?;
     engine.define_method(math, "sin", 1, |e, _, a, _| {
         Ok(JsValue::from_f64(e.to_number(arg0(a)).sin()))
@@ -93,8 +113,29 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
             e.to_number(arg0(a)).atan2(e.to_number(arg_at(a, 1))),
         ))
     })?;
+    engine.define_method(math, "sinh", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64(e.to_number(arg0(a)).sinh()))
+    })?;
+    engine.define_method(math, "cosh", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64(e.to_number(arg0(a)).cosh()))
+    })?;
+    engine.define_method(math, "tanh", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64(e.to_number(arg0(a)).tanh()))
+    })?;
+    engine.define_method(math, "asinh", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64(e.to_number(arg0(a)).asinh()))
+    })?;
+    engine.define_method(math, "acosh", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64(e.to_number(arg0(a)).acosh()))
+    })?;
+    engine.define_method(math, "atanh", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64(e.to_number(arg0(a)).atanh()))
+    })?;
     engine.define_method(math, "log", 1, |e, _, a, _| {
         Ok(JsValue::from_f64(e.to_number(arg0(a)).ln()))
+    })?;
+    engine.define_method(math, "log1p", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64(e.to_number(arg0(a)).ln_1p()))
     })?;
     engine.define_method(math, "log2", 1, |e, _, a, _| {
         Ok(JsValue::from_f64(e.to_number(arg0(a)).log2()))
@@ -104,6 +145,12 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
     })?;
     engine.define_method(math, "exp", 1, |e, _, a, _| {
         Ok(JsValue::from_f64(e.to_number(arg0(a)).exp()))
+    })?;
+    engine.define_method(math, "expm1", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64(e.to_number(arg0(a)).exp_m1()))
+    })?;
+    engine.define_method(math, "fround", 1, |e, _, a, _| {
+        Ok(JsValue::from_f64((e.to_number(arg0(a)) as f32) as f64))
     })?;
     engine.define_method(math, "min", 2, |e, _, a, _| {
         let mut best = f64::INFINITY;
@@ -226,8 +273,30 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
             .is_some_and(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0);
         Ok(JsValue::from_bool(ok))
     })?;
-    engine.define_method(num_ctor, "parseInt", 2, global_parse_int)?;
-    engine.define_method(num_ctor, "parseFloat", 1, global_parse_float)?;
+    let pi_fn = engine.register_static_method("parseInt", 2, 0, global_parse_int)?;
+    let pf_fn = engine.register_static_method("parseFloat", 1, 0, global_parse_float)?;
+    let pi_k = engine.interner.intern("parseInt");
+    let pf_k = engine.interner.intern("parseFloat");
+    engine.define_own_data(
+        num_ctor,
+        pi_k,
+        JsValue::from_obj_id(pi_fn),
+        PropFlags::DATA_NON_ENUM,
+    );
+    engine.define_own_data(
+        num_ctor,
+        pf_k,
+        JsValue::from_obj_id(pf_fn),
+        PropFlags::DATA_NON_ENUM,
+    );
+    engine.define_method(np, "toLocaleString", 0, |e, this, _, _| {
+        let n = if this.as_obj_id() == Some(e.number_proto) {
+            0.0
+        } else {
+            e.to_number(this)
+        };
+        e.alloc_string_val(format_js_number(n))
+    })?;
     engine.set_global("Number", JsValue::from_obj_id(num_ctor));
 
     // Boolean.prototype & Boolean
@@ -243,36 +312,50 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
         bool_ctor,
         proto_k,
         JsValue::from_obj_id(bp),
+        PropFlags::DATA_READONLY,
+    );
+    engine.define_own_data(
+        bp,
+        ctor_k,
+        JsValue::from_obj_id(bool_ctor),
         PropFlags::DATA_NON_ENUM,
     );
     engine.set_global("Boolean", JsValue::from_obj_id(bool_ctor));
 
-    // Global functions & constants
-    engine.set_global("NaN", JsValue::NAN);
-    engine.set_global("Infinity", JsValue::from_f64(f64::INFINITY));
-    engine.set_global("undefined", JsValue::UNDEFINED);
+    // Global functions & constants (NaN/Infinity/undefined are non-writable, non-enumerable, non-configurable)
     let g = engine.global;
+    let nan_k = engine.interner.well_known.nan;
+    let inf_k = engine.interner.well_known.infinity;
+    let undef_k = engine.interner.well_known.undefined;
+    engine.define_own_data(g, nan_k, JsValue::NAN, PropFlags::DATA_READONLY);
+    engine.define_own_data(
+        g,
+        inf_k,
+        JsValue::from_f64(f64::INFINITY),
+        PropFlags::DATA_READONLY,
+    );
+    engine.define_own_data(g, undef_k, JsValue::UNDEFINED, PropFlags::DATA_READONLY);
     engine.set_global("globalThis", JsValue::from_obj_id(g));
 
-    let pi_fn = engine.register_static_fn("parseInt", 2, 0, global_parse_int)?;
     engine.set_global("parseInt", JsValue::from_obj_id(pi_fn));
-    let pf_fn = engine.register_static_fn("parseFloat", 1, 0, global_parse_float)?;
     engine.set_global("parseFloat", JsValue::from_obj_id(pf_fn));
-    let isnan_fn = engine.register_static_fn("isNaN", 1, 0, |e, _, a, _| {
+    let isnan_fn = engine.register_static_method("isNaN", 1, 0, |e, _, a, _| {
         Ok(JsValue::from_bool(e.to_number(arg0(a)).is_nan()))
     })?;
     engine.set_global("isNaN", JsValue::from_obj_id(isnan_fn));
-    let isfin_fn = engine.register_static_fn("isFinite", 1, 0, |e, _, a, _| {
+    let isfin_fn = engine.register_static_method("isFinite", 1, 0, |e, _, a, _| {
         Ok(JsValue::from_bool(e.to_number(arg0(a)).is_finite()))
     })?;
     engine.set_global("isFinite", JsValue::from_obj_id(isfin_fn));
-    let enc_comp = engine.register_static_fn("encodeURIComponent", 1, 0, encode_uri_component)?;
+    let enc_comp =
+        engine.register_static_method("encodeURIComponent", 1, 0, encode_uri_component)?;
     engine.set_global("encodeURIComponent", JsValue::from_obj_id(enc_comp));
-    let dec_comp = engine.register_static_fn("decodeURIComponent", 1, 0, decode_uri_component)?;
+    let dec_comp =
+        engine.register_static_method("decodeURIComponent", 1, 0, decode_uri_component)?;
     engine.set_global("decodeURIComponent", JsValue::from_obj_id(dec_comp));
-    let enc_uri = engine.register_static_fn("encodeURI", 1, 0, encode_uri)?;
+    let enc_uri = engine.register_static_method("encodeURI", 1, 0, encode_uri)?;
     engine.set_global("encodeURI", JsValue::from_obj_id(enc_uri));
-    let dec_uri = engine.register_static_fn("decodeURI", 1, 0, decode_uri_component)?;
+    let dec_uri = engine.register_static_method("decodeURI", 1, 0, decode_uri_component)?;
     engine.set_global("decodeURI", JsValue::from_obj_id(dec_uri));
 
     Ok(())

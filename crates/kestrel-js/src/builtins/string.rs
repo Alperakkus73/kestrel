@@ -46,6 +46,7 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
     engine.define_method(sp, "repeat", 1, str_repeat)?;
     engine.define_method(sp, "charAt", 1, str_char_at)?;
     engine.define_method(sp, "charCodeAt", 1, str_char_code_at)?;
+    engine.define_method(sp, "codePointAt", 1, str_code_point_at)?;
     engine.define_method(sp, "at", 1, str_at)?;
     engine.define_method(sp, "concat", 1, str_concat)?;
     engine.define_method(sp, "toString", 0, |eng, this, _, _| {
@@ -56,6 +57,14 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
         let s = eng.value_to_string(this);
         eng.alloc_string_val(s)
     })?;
+    let iter_fn = engine.register_static_method("[Symbol.iterator]", 0, 0, str_iterator)?;
+    let sym_iter_k = engine.interner.well_known.symbol_iterator;
+    engine.define_own_data(
+        sp,
+        sym_iter_k,
+        JsValue::from_obj_id(iter_fn),
+        PropFlags::BUILTIN_METHOD,
+    );
 
     let str_ctor = engine.register_static_ctor("String", 1, 0, |eng, _, args, _| {
         let s = match args.first() {
@@ -70,7 +79,7 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
         str_ctor,
         proto_k,
         JsValue::from_obj_id(sp),
-        PropFlags::DATA_NON_ENUM,
+        PropFlags::DATA_READONLY,
     );
     engine.define_own_data(
         sp,
@@ -82,6 +91,57 @@ pub fn install(engine: &mut JsEngine) -> Result<(), JsError> {
     engine.define_method(str_ctor, "fromCodePoint", 1, str_from_char_code)?;
     engine.set_global("String", JsValue::from_obj_id(str_ctor));
     Ok(())
+}
+
+fn str_iterator(
+    engine: &mut JsEngine,
+    this: JsValue,
+    _args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    if this.is_nullish() {
+        return Err(JsError::TypeError(
+            "String.prototype[Symbol.iterator] called on null or undefined".into(),
+        ));
+    }
+    let chars: Vec<char> = engine.value_to_string(this).chars().collect();
+    let mut items = Vec::with_capacity(chars.len());
+    for ch in chars {
+        items.push(engine.alloc_string_val(ch.to_string())?);
+    }
+    engine.make_builtin_iterator(items)
+}
+
+fn str_code_point_at(
+    engine: &mut JsEngine,
+    this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    if this.is_nullish() {
+        return Err(JsError::TypeError(
+            "String.prototype.codePointAt called on null or undefined".into(),
+        ));
+    }
+    let s = engine.value_to_string(this);
+    let pos_f = args.first().map(|&v| engine.to_number(v)).unwrap_or(0.0);
+    if pos_f.is_nan() || pos_f < 0.0 || !pos_f.is_finite() {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let pos = pos_f as usize;
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let Some(&first) = utf16.get(pos) else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    if (0xD800..=0xDBFF).contains(&first) {
+        if let Some(&second) = utf16.get(pos + 1) {
+            if (0xDC00..=0xDFFF).contains(&second) {
+                let cp = 0x10000 + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00));
+                return Ok(JsValue::from_i32(cp as i32));
+            }
+        }
+    }
+    Ok(JsValue::from_i32(first as i32))
 }
 
 fn str_from_char_code(
@@ -172,7 +232,7 @@ fn str_substr(
         Some(v) if !v.is_undefined() => engine.to_number(v).max(0.0) as usize,
         _ => len.saturating_sub(start),
     };
-    let end = (start + count).min(len);
+    let end = start.saturating_add(count).min(len);
     let res: String = chars[start..end].iter().collect();
     engine.alloc_string_val(res)
 }

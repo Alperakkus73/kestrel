@@ -236,6 +236,13 @@ pub enum ExtractedScript {
     },
 }
 
+/// Extracted `<script>` entry annotated with whether `type="module"` was specified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedScriptEntry {
+    pub script: ExtractedScript,
+    pub is_module: bool,
+}
+
 /// Extracted `<img>` metadata from the DOM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedImage {
@@ -984,33 +991,49 @@ impl ArenaDom {
 
     /// Extracts inline and external `<script>` elements in document order (skipping non-JS types).
     pub fn extract_scripts(&self) -> Vec<ExtractedScript> {
+        self.extract_scripts_detailed()
+            .into_iter()
+            .map(|e| e.script)
+            .collect()
+    }
+
+    /// Extracts `<script>` elements in document order while preserving `type="module"` metadata.
+    pub fn extract_scripts_detailed(&self) -> Vec<ExtractedScriptEntry> {
         let mut out = Vec::new();
         let mut stack = vec![self.document()];
         while let Some(id) = stack.pop() {
             let n = self.node(id);
             if let Some(el) = n.as_element() {
                 if el.tag_name() == "script" {
-                    let is_js_type = el.get_attr("type").is_none_or(|t| {
-                        let t = t.trim().to_ascii_lowercase();
-                        t.is_empty()
-                            || t == "text/javascript"
-                            || t == "application/javascript"
-                            || t == "application/ecmascript"
-                            || t == "text/ecmascript"
-                            || t == "module"
-                    });
+                    let type_lower = el
+                        .get_attr("type")
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let is_module = type_lower == "module";
+                    let is_js_type = type_lower.is_empty()
+                        || type_lower == "text/javascript"
+                        || type_lower == "application/javascript"
+                        || type_lower == "application/ecmascript"
+                        || type_lower == "text/ecmascript"
+                        || is_module;
                     if is_js_type {
                         if let Some(src) = el.get_attr("src").map(str::trim).filter(|s| !s.is_empty())
                         {
-                            out.push(ExtractedScript::External {
-                                src: src.to_owned(),
-                                defer: el.get_attr("defer").is_some(),
-                                async_flag: el.get_attr("async").is_some(),
+                            out.push(ExtractedScriptEntry {
+                                script: ExtractedScript::External {
+                                    src: src.to_owned(),
+                                    defer: el.get_attr("defer").is_some(),
+                                    async_flag: el.get_attr("async").is_some(),
+                                },
+                                is_module,
                             });
                         } else {
                             let code = self.text_content(id);
                             if !code.trim().is_empty() {
-                                out.push(ExtractedScript::Inline(code));
+                                out.push(ExtractedScriptEntry {
+                                    script: ExtractedScript::Inline(code),
+                                    is_module,
+                                });
                             }
                         }
                     }

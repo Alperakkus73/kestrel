@@ -116,6 +116,19 @@ pub enum ForLeft {
 }
 
 #[derive(Debug, Clone)]
+pub enum ImportSpecifier {
+    Default(String),
+    Namespace(String),
+    Named { imported: String, local: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportSpecifier {
+    pub local: String,
+    pub exported: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum Stmt {
     Empty,
     Block(Vec<Stmt>),
@@ -172,6 +185,21 @@ pub enum Stmt {
         catch_param: Option<Pattern>,
         catch_block: Option<Vec<Stmt>>,
         finally_block: Option<Vec<Stmt>>,
+    },
+    Import {
+        specifiers: Vec<ImportSpecifier>,
+        source: String,
+    },
+    ExportDecl(Box<Stmt>),
+    ExportDefaultExpr(Expr),
+    ExportDefaultDecl(Box<Stmt>),
+    ExportNamed {
+        specifiers: Vec<ExportSpecifier>,
+        source: Option<String>,
+    },
+    ExportAll {
+        exported: Option<String>,
+        source: String,
     },
 }
 
@@ -338,4 +366,6 @@ pub enum Expr {
         args: Vec<CallArg>,
     },
     Await(Box<Expr>),
+    DynamicImport(Box<Expr>),
+    ImportMeta,
 }

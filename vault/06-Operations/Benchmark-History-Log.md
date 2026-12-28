@@ -1,6 +1,6 @@
 ---
 tags: [ops, performance, benchmark]
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 
 # Kestrel Benchmark History Log (`--release`)
@@ -47,6 +47,22 @@ updated: 2026-12-26
 
 ---
 
-## Sıradaki Hedef Satır (v3 — Test262 + Web API'ler + ARM64 Baseline JIT)
+## v2.2 (Web API'ler + ES2024 Modülleri + TypedArray + Resmi TC39 Test262 — 2026-12-28)
+
+| Metrik | `kestrel-js` v0.2 + Web API'ler | `boa_engine 0.20` | Değerlendirme |
+| :--- | ---: | ---: | :--- |
+| **Boşta Yeni VM Heap** | **104.9 KiB** (`107.401 B`) | ~1.000+ KiB | 9 `TypedArray`, `DataView`, `TextEncoder`/`Decoder`, 7 `Error` proto, tam `Object`/`Math` ile hâlâ **`< 160 KiB`**! |
+| **Soğuk VM Başlatma** | **171.7 µs** | 436.4 µs | **2.54× daha hızlı** |
+| **5K Nesne + 10K Sıcak Okuma** | **8.09 ms** (`3` Shape, **%99.975 IC**) | 16.10 ms | **1.99× daha hızlı** |
+| **Aktif JS DOM + Web API Sayfa RAM** | **164.3 KiB** (**0 OS worker**) | 1.030.6 KiB (+1 worker) | `fetch`/`URL`/`MutationObserver`/Event Loop dahil **6.27× daha hafif** (`< 200 KiB`) |
+| **`hibernate_js()` Süresi** | **0.029 ms** (`-157.7 KiB` iade) | 0.45 ms (`-1.00 MiB`) | **15.5× daha hızlı uyutma**, DOM/DisplayList korunur |
+| **Resmi TC39 Test262 (33.699 test)** | **15.022 / 33.699 (%44.58)**, **0 panik** | — | Başlangıç `%28.69` (`9.668`, 1 panik) → **+5.354 test (+15.89 puan)** (`Math` `%94.19`, `Object` `%80.29`) |
+| **Toplam Workspace Testi** | **171 / 171 PASS** (`0` clippy uyarısı) | 153 / 153 (v2.1) | +18 yeni test (6 binary/modül + 7 test262 + 5 web_apis) |
+
+- Diğer v2.2 `--release` doğrulamaları: Boşta çekirdek `68.86 KiB`, Ön-Lite `VmRSS` `6.70 MiB` (**44.8×** vs 300 MiB), YT+Reddit Shield `48/48 (%100)` @ `469.3 ns`, Lite render `3.40 ms (294 FPS)` / trim `0 B`, 4-shard arama `4.018 belge/sn` (P50 `1.85 ms` / P99 `2.52 ms`, `557 QPS`), `demo-e2e` `769.23 ms` (`10/10 PASS`).
+
+---
+
+## Sıradaki Hedef Satır (v3 — Test262 %75+ + Polimorfik IC + ARM64 Baseline JIT)
 - Polimorfik IC (4 girişli PIC) + ARM64 Baseline JIT ile sıcak döngü hedefi: **`< 2.0 ms`** (>7× vs Boa)
-- Resmi TC39 Test262 otomatik uyumluluk raporu + ES Modules (`import`/`export`), `TypedArray`, `WeakMap` + `fetch`/`URL`/`MutationObserver`/EventLoop Web API genişlemesi
+- `WeakMap`/`WeakSet`/`BigInt`/generators/`Intl` + Test262 `%75+` + `WebStreams`/`ResizeObserver`/gerçek ağlı `FetchTransport` + Android `v0.4.0` APK.

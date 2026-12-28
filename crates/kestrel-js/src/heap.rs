@@ -63,11 +63,192 @@ pub enum PromiseState {
     Rejected(JsValue),
 }
 
+/// Numeric element format for ES2024 `TypedArray` views (`100% safe Rust`, zero `unsafe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TypedArrayKind {
+    Int8 = 0,
+    Uint8 = 1,
+    Uint8Clamped = 2,
+    Int16 = 3,
+    Uint16 = 4,
+    Int32 = 5,
+    Uint32 = 6,
+    Float32 = 7,
+    Float64 = 8,
+}
+
+impl TypedArrayKind {
+    pub const ALL: [TypedArrayKind; 9] = [
+        Self::Int8,
+        Self::Uint8,
+        Self::Uint8Clamped,
+        Self::Int16,
+        Self::Uint16,
+        Self::Int32,
+        Self::Uint32,
+        Self::Float32,
+        Self::Float64,
+    ];
+
+    #[inline]
+    pub const fn from_tag(tag: u64) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Int8),
+            1 => Some(Self::Uint8),
+            2 => Some(Self::Uint8Clamped),
+            3 => Some(Self::Int16),
+            4 => Some(Self::Uint16),
+            5 => Some(Self::Int32),
+            6 => Some(Self::Uint32),
+            7 => Some(Self::Float32),
+            8 => Some(Self::Float64),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn elem_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn ctor_name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+        }
+    }
+
+    /// Read element at `byte_pos` (little-endian host byte order) into a NaN-boxed `JsValue`.
+    #[inline]
+    pub fn read_elem(self, buf: &[u8], byte_pos: usize) -> Option<JsValue> {
+        let end = byte_pos.checked_add(self.elem_size())?;
+        let slice = buf.get(byte_pos..end)?;
+        Some(match self {
+            Self::Int8 => JsValue::from_i32(slice[0] as i8 as i32),
+            Self::Uint8 | Self::Uint8Clamped => JsValue::from_i32(slice[0] as i32),
+            Self::Int16 => JsValue::from_i32(i16::from_le_bytes([slice[0], slice[1]]) as i32),
+            Self::Uint16 => JsValue::from_i32(u16::from_le_bytes([slice[0], slice[1]]) as i32),
+            Self::Int32 => {
+                JsValue::from_i32(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+            }
+            Self::Uint32 => {
+                let v = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                if v <= i32::MAX as u32 {
+                    JsValue::from_i32(v as i32)
+                } else {
+                    JsValue::from_f64(v as f64)
+                }
+            }
+            Self::Float32 => {
+                let v = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64;
+                JsValue::from_f64(v)
+            }
+            Self::Float64 => {
+                let v = f64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                JsValue::from_f64(v)
+            }
+        })
+    }
+
+    /// Write ECMAScript numeric value `n` at `byte_pos` following ES2024 coercion semantics.
+    #[inline]
+    pub fn write_elem(self, buf: &mut [u8], byte_pos: usize, n: f64) {
+        let Some(end) = byte_pos.checked_add(self.elem_size()) else {
+            return;
+        };
+        let Some(slice) = buf.get_mut(byte_pos..end) else {
+            return;
+        };
+        match self {
+            Self::Int8 => {
+                let i = crate::value::to_int32(n) as i8;
+                slice[0] = i as u8;
+            }
+            Self::Uint8 => {
+                let u = crate::value::to_uint32(n) as u8;
+                slice[0] = u;
+            }
+            Self::Uint8Clamped => {
+                let u = if n.is_nan() || n <= 0.0 {
+                    0u8
+                } else if n >= 255.0 {
+                    255u8
+                } else {
+                    // ES2024 ToUint8Clamp: round half to even
+                    let f = n.floor();
+                    let diff = n - f;
+                    if diff < 0.5 {
+                        f as u8
+                    } else if diff > 0.5 || (f as u64) % 2 == 1 {
+                        (f + 1.0) as u8
+                    } else {
+                        f as u8
+                    }
+                };
+                slice[0] = u;
+            }
+            Self::Int16 => {
+                let i = crate::value::to_int32(n) as i16;
+                slice.copy_from_slice(&i.to_le_bytes());
+            }
+            Self::Uint16 => {
+                let u = crate::value::to_uint32(n) as u16;
+                slice.copy_from_slice(&u.to_le_bytes());
+            }
+            Self::Int32 => {
+                let i = crate::value::to_int32(n);
+                slice.copy_from_slice(&i.to_le_bytes());
+            }
+            Self::Uint32 => {
+                let u = crate::value::to_uint32(n);
+                slice.copy_from_slice(&u.to_le_bytes());
+            }
+            Self::Float32 => {
+                let f = n as f32;
+                slice.copy_from_slice(&f.to_le_bytes());
+            }
+            Self::Float64 => {
+                slice.copy_from_slice(&n.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Specialized internal payload for JS objects (`Ordinary`, `Array`, `Closure`, `Promise`, etc.).
 #[derive(Debug, Clone)]
 pub enum ObjectKind {
     Ordinary,
     Array(Vec<JsValue>),
+    ArrayBuffer {
+        data: Vec<u8>,
+    },
+    TypedArray {
+        kind: TypedArrayKind,
+        buffer: ObjId,
+        byte_offset: usize,
+        length: usize,
+    },
+    DataView {
+        buffer: ObjId,
+        byte_offset: usize,
+        byte_length: usize,
+    },
     Closure {
         proto_idx: u32,
         upvalues: Vec<UpvalueId>,
@@ -84,6 +265,8 @@ pub enum ObjectKind {
         arity: u16,
         /// Optional opaque tag (e.g. DOM `NodeId(u32)` or host handle) attached to closures.
         tag: u64,
+        /// Whether `new` / `Reflect.construct` is permitted (`false` for built-in methods/getters).
+        is_constructor: bool,
     },
     BoundFunction {
         target: ObjId,
@@ -136,9 +319,14 @@ pub struct JsObject {
     pub kind: ObjectKind,
     pub extensible: bool,
     pub is_prototype: bool,
+    /// Bitmask tracking deletion of virtual Function `name` (`1`) / `length` (`2`) properties.
+    pub fn_deleted_mask: u8,
 }
 
 impl JsObject {
+    pub const FN_DEL_NAME: u8 = 1 << 0;
+    pub const FN_DEL_LENGTH: u8 = 1 << 1;
+
     pub fn new(prototype: Option<ObjId>, kind: ObjectKind) -> Self {
         Self {
             prototype,
@@ -149,6 +337,7 @@ impl JsObject {
             kind,
             extensible: true,
             is_prototype: false,
+            fn_deleted_mask: 0,
         }
     }
 
@@ -164,6 +353,7 @@ impl JsObject {
             kind,
             extensible: true,
             is_prototype: false,
+            fn_deleted_mask: 0,
         }
     }
 
@@ -342,6 +532,7 @@ impl JsObject {
         }
         bytes += match &self.kind {
             ObjectKind::Array(v) => v.capacity() * 8,
+            ObjectKind::ArrayBuffer { data } => data.capacity(),
             ObjectKind::Closure { upvalues, .. } => upvalues.capacity() * 4,
             ObjectKind::BoundFunction { bound_args, .. } => bound_args.capacity() * 8,
             ObjectKind::Map { entries } => entries.capacity() * 16,
@@ -575,6 +766,78 @@ impl Heap {
         }
     }
 
+    /// Seal an object (`Object.seal`): non-extensible and all own properties non-configurable.
+    pub fn seal_obj(&mut self, id: ObjId) {
+        let mut mutated_proto = false;
+        if let Some(Some(obj)) = self.objects.get_mut(id.0 as usize) {
+            mutated_proto = obj.is_prototype;
+            obj.convert_to_dictionary(&self.shapes);
+            obj.extensible = false;
+            if let Some(ref mut dict) = obj.dict {
+                for (_, entry) in dict.iter_mut() {
+                    entry.flags =
+                        PropFlags::from_bits(entry.flags.bits() & !PropFlags::CONFIGURABLE);
+                }
+            }
+        }
+        if mutated_proto {
+            self.bump_proto_epoch();
+        }
+    }
+
+    /// Mark an object non-extensible (`Object.preventExtensions`).
+    pub fn prevent_extensions(&mut self, id: ObjId) {
+        if let Some(Some(obj)) = self.objects.get_mut(id.0 as usize) {
+            obj.extensible = false;
+        }
+    }
+
+    /// Check `Object.isSealed`: non-extensible and every own property is non-configurable.
+    pub fn is_sealed_obj(&self, id: ObjId) -> bool {
+        let Some(obj) = self.get_obj(id) else {
+            return true;
+        };
+        if obj.extensible {
+            return false;
+        }
+        if let ObjectKind::Array(elems) = &obj.kind {
+            if !elems.is_empty() {
+                return false;
+            }
+        }
+        for k in obj.own_keys(&self.shapes, false) {
+            if let Some((_, flags)) = obj.get_own_entry(k, &self.shapes) {
+                if flags.configurable() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Check `Object.isFrozen`: non-extensible, non-configurable, and all own data props non-writable.
+    pub fn is_frozen_obj(&self, id: ObjId) -> bool {
+        let Some(obj) = self.get_obj(id) else {
+            return true;
+        };
+        if obj.extensible {
+            return false;
+        }
+        if let ObjectKind::Array(elems) = &obj.kind {
+            if !elems.is_empty() {
+                return false;
+            }
+        }
+        for k in obj.own_keys(&self.shapes, false) {
+            if let Some((_, flags)) = obj.get_own_entry(k, &self.shapes) {
+                if flags.configurable() || (!flags.is_accessor() && flags.writable()) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Run a full Tri-Color Mark-Sweep GC cycle from all live VM roots.
     pub fn collect_garbage(&mut self, root_values: &[JsValue], root_objects: &[ObjId], root_upvalues: &[UpvalueId]) {
         let mut obj_marked = vec![false; self.objects.len()];
@@ -748,6 +1011,13 @@ impl Heap {
                                 obj_marked[idx] = true;
                                 gray_objs.push(o);
                             }
+                        }
+                    }
+                    ObjectKind::TypedArray { buffer, .. } | ObjectKind::DataView { buffer, .. } => {
+                        let idx = buffer.0 as usize;
+                        if idx < obj_marked.len() && !obj_marked[idx] {
+                            obj_marked[idx] = true;
+                            gray_objs.push(*buffer);
                         }
                     }
                     _ => {}
