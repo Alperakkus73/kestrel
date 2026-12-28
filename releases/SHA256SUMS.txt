@@ -1,2 +1,3 @@
 37cd5ef3deecaa9c575c06268ac9748d668f5cc92e595539765c34d5bf163d35  kestrel-v0.3.0-kestrel-js-debug.apk
 b53f72c64e9ec1252e62ac1d3ba88134a1a5da3a2a4ca099bf3e3fb4a93725f5  kestrel-v0.4.0-webapis-test262-debug.apk
+ff5439171368086ecee9f9fe1bfdde41d49aabfff67942865d4cdd8c2a1e7567  kestrel-v0.4.1-ua-fix-debug.apk

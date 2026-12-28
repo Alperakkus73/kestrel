@@ -51,7 +51,7 @@ use crate::kestrel_js_bridge::KestrelJsRuntime;
 
 /// Default mobile-first User-Agent string exposed via `navigator.userAgent`.
 pub const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Kestrel/0.1 Mobile Safari/537.36";
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 /// Sentinel key representing `window` in the event-listener registry.
 #[cfg(feature = "boa-legacy")]

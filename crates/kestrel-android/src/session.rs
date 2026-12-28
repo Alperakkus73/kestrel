@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use kestrel_engine::{
     escape_html, render_error_page_html, resolve_url, ArenaDom, BrowserEngine, EngineConfig,
-    EnginePage, ExtractedScript, TapOutcome,
+    EnginePage, ExtractedScript, FetchHandler, FetchRequest, FetchResponse, JsConfig, TapOutcome,
 };
 use kestrel_net::{
     csp_set_allows_resource, strip_tracking_params, AdBlockEngine, BlockCategory, CookieStore,
@@ -447,6 +447,61 @@ struct LiteRuntime {
     dark_mode: bool,
 }
 
+/// Live [`FetchHandler`] connecting `kestrel-js` Web `fetch()` and dynamic ES module loading
+/// in Lite Rust mode directly to [`KestrelNetClient`] (rustls HTTP/2 + AdBlock Shield + cookies).
+struct LiteNetFetchHandler {
+    net: KestrelNetClient,
+    runtime_handle: RuntimeHandle,
+}
+
+impl LiteNetFetchHandler {
+    fn new(net: KestrelNetClient, runtime_handle: RuntimeHandle) -> Self {
+        Self {
+            net,
+            runtime_handle,
+        }
+    }
+}
+
+impl FetchHandler for LiteNetFetchHandler {
+    fn fetch(&self, req: &FetchRequest) -> Result<FetchResponse, String> {
+        let method = http::Method::from_bytes(req.method.as_bytes()).unwrap_or(http::Method::GET);
+        let opts = RequestOptions {
+            method,
+            resource_type: ResourceType::Xhr,
+            headers: req.headers.clone(),
+            body: req.body.clone(),
+            bypass_cache: false,
+            max_bytes_override: Some(1024 * 1024),
+            ..RequestOptions::default()
+        };
+        let client = self.net.clone();
+        let url = req.url.clone();
+        let fut = async move { client.fetch_with_options(&url, opts).await };
+        let resp = if RuntimeHandle::try_current().is_ok() {
+            let handle = self.runtime_handle.clone();
+            std::thread::scope(|s| s.spawn(move || handle.block_on(fut)).join())
+                .map_err(|_| "fetch worker thread panicked".to_string())?
+        } else {
+            self.runtime_handle.block_on(fut)
+        }
+        .map_err(|e| e.to_string())?;
+
+        let status_text = http::StatusCode::from_u16(resp.status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("")
+            .to_owned();
+        Ok(FetchResponse {
+            status: resp.status,
+            status_text,
+            url: resp.final_url,
+            headers: resp.headers,
+            body: resp.body,
+        })
+    }
+}
+
 impl LiteRuntime {
     fn new(
         adblock: Arc<AdBlockEngine>,
@@ -466,6 +521,7 @@ impl LiteRuntime {
 
         let mut net_cfg = NetClientConfig::mobile_low_ram()
             .with_user_agent(DEFAULT_USER_AGENT)
+            .with_max_response_bytes(4 * 1024 * 1024)
             .with_adblock_enabled(adblock.is_enabled())
             .with_timeouts(connect_timeout, request_timeout);
         if let Some(dir) = cache_dir {
@@ -491,11 +547,16 @@ impl LiteRuntime {
         let net =
             KestrelNetClient::with_components(net_cfg, adblock, cache, cookies, security, None)?;
 
+        let fetch_handler: Arc<dyn FetchHandler> =
+            Arc::new(LiteNetFetchHandler::new(net.clone(), runtime.handle().clone()));
         let measurer = Arc::new(FontTextMeasurer::new_lazy());
         let engine_cfg = EngineConfig {
             enable_js,
             dark_mode,
-            ..EngineConfig::default()
+            js: JsConfig {
+                fetch_handler: Some(fetch_handler),
+                ..JsConfig::default()
+            },
         };
         let engine = BrowserEngine::with_text_measurer(engine_cfg, Arc::clone(&measurer) as Arc<_>);
         let renderer = KestrelRenderer::new_mobile_low_ram();

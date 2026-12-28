@@ -23,8 +23,11 @@ use crate::security::{
     csp_set_allows_resource, CspPolicy, MixedContentDecision, SecurityPolicy, SecurityPolicyConfig,
 };
 
-/// Default mobile User-Agent advertised by Kestrel.
-pub const DEFAULT_USER_AGENT: &str = "Kestrel/1.0 (Android; Mobile)";
+/// Default modern Android 14 mobile User-Agent advertised by Kestrel so global web
+/// origins (YouTube, Google, Reddit, Cloudflare) serve full mobile documents instead of
+/// redirecting to legacy `/supported_browsers` gates.
+pub const DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 /// Configuration for [`KestrelNetClient`].
 #[derive(Debug, Clone)]
@@ -599,6 +602,28 @@ impl KestrelNetClient {
                     http::header::ACCEPT_LANGUAGE,
                     &self.config.accept_language,
                 );
+            }
+
+            if options.resource_type == ResourceType::Document {
+                const DOC_BROWSER_HEADERS: &[(&str, &str)] = &[
+                    ("sec-ch-ua", "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""),
+                    ("sec-ch-ua-mobile", "?1"),
+                    ("sec-ch-ua-platform", "\"Android\""),
+                    ("upgrade-insecure-requests", "1"),
+                    ("sec-fetch-dest", "document"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-site", "none"),
+                    ("sec-fetch-user", "?1"),
+                ];
+                for &(hdr_name, hdr_val) in DOC_BROWSER_HEADERS {
+                    if !options
+                        .headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(hdr_name))
+                    {
+                        req_builder = req_builder.header(hdr_name, hdr_val);
+                    }
+                }
             }
 
             for (name, value) in &options.headers {

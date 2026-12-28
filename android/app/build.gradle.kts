@@ -12,8 +12,8 @@ android {
         applicationId = "dev.kestrel.browser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0-webapis-test262"
+        versionCode = 5
+        versionName = "0.4.1-ua-fix"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

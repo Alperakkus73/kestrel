@@ -375,11 +375,12 @@ class MainActivity :
             return
         }
 
-        val currentTargetUrl = if (!targetLite) {
+        val rawTargetUrl = if (!targetLite) {
             tab.url
         } else {
             fullWebController.currentUrl.ifBlank { tab.url }
         }
+        val currentTargetUrl = unwrapSupportedBrowsersRedirect(rawTargetUrl)
         tab.url = currentTargetUrl
         tab.savedWebViewState = null
         tab.isHibernated = false
@@ -397,6 +398,21 @@ class MainActivity :
         }
         syncChromeForActiveTab()
         refreshTelemetryAsync()
+    }
+
+    private fun unwrapSupportedBrowsersRedirect(url: String): String {
+        val parsed = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            return url
+        }
+        if (parsed.path?.contains("supported_browsers", ignoreCase = true) == true) {
+            val nextUrl = parsed.getQueryParameter("next_url")?.trim()
+            if (!nextUrl.isNullOrEmpty() && (nextUrl.startsWith("https://") || nextUrl.startsWith("http://"))) {
+                return nextUrl
+            }
+        }
+        return url
     }
 
     // -------------------------------------------------------------------------

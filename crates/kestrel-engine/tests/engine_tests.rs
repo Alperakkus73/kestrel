@@ -311,7 +311,7 @@ fn boa_js_dom_manipulation_click_relayout_and_infinite_loop_guard() {
     assert!(page
         .console_logs
         .iter()
-        .any(|m| m.level == ConsoleLevel::Warn && m.text.contains("Kestrel/0.1")));
+        .any(|m| m.level == ConsoleLevel::Warn && m.text.contains("Chrome/131.0.0.0")));
 
     // Verify DOM mutations from script
     let heading_id = page.dom().get_element_by_id("heading").unwrap();
