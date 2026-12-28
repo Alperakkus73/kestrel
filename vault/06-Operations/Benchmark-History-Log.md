@@ -57,6 +57,9 @@ updated: 2026-12-28
 | **Aktif JS DOM + Web API Sayfa RAM** | **164.3 KiB** (**0 OS worker**) | 1.030.6 KiB (+1 worker) | `fetch`/`URL`/`MutationObserver`/Event Loop dahil **6.27× daha hafif** (`< 200 KiB`) |
 | **`hibernate_js()` Süresi** | **0.029 ms** (`-157.7 KiB` iade) | 0.45 ms (`-1.00 MiB`) | **15.5× daha hızlı uyutma**, DOM/DisplayList korunur |
 | **Resmi TC39 Test262 (33.699 test)** | **15.022 / 33.699 (%44.58)**, **0 panik** | — | Başlangıç `%28.69` (`9.668`, 1 panik) → **+5.354 test (+15.89 puan)** (`Math` `%94.19`, `Object` `%80.29`) |
+| **Android `arm64-v8a` `.so`** | **6.53 MiB** (`0` Boa, `0` C++, `23/23` JNI, `0x4000`) | 9.2 MiB (v2 Boa ile) | Yalnızca `+0.21 MiB` artışla tüm Web API'ler + TypedArray + ES Modules (**hâlâ `<7 MiB`!**) |
+| **Android `x86_64` `.so`** | **7.48 MiB** (`0` Boa, `0` C++, `23/23` JNI, `0x4000`) | 10.7 MiB (v2 Boa ile) | **-3.22 MiB** vs v2 Boa |
+| **Android Dual-ABI APK** | **19.62 MiB** (`0.4.0-webapis-test262-dev`, `versionCode=4`) | 26.4 MiB (v2 Boa ile) | **-6.78 MiB** vs v2 Boa (`zipalign 16KB PASS`, `apksigner v2`) |
 | **Toplam Workspace Testi** | **171 / 171 PASS** (`0` clippy uyarısı) | 153 / 153 (v2.1) | +18 yeni test (6 binary/modül + 7 test262 + 5 web_apis) |
 
 - Diğer v2.2 `--release` doğrulamaları: Boşta çekirdek `68.86 KiB`, Ön-Lite `VmRSS` `6.70 MiB` (**44.8×** vs 300 MiB), YT+Reddit Shield `48/48 (%100)` @ `469.3 ns`, Lite render `3.40 ms (294 FPS)` / trim `0 B`, 4-shard arama `4.018 belge/sn` (P50 `1.85 ms` / P99 `2.52 ms`, `557 QPS`), `demo-e2e` `769.23 ms` (`10/10 PASS`).

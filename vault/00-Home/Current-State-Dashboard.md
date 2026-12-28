@@ -17,6 +17,9 @@ version: v2.2-webapis-test262
 | **Rust Testleri (9 Crate)** | `cargo test --workspace` | **171 / 171 PASS** (`0` fail, `0` ignored) |
 | **Strict Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` | **0 uyarı** (EXIT 0) |
 | **Android `aarch64` Kontrol** | `cargo check -p kestrel-android --target aarch64-linux-android` | **0 uyarı**, **0 Boa**, **0 C++** |
+| **Native `.so` (`arm64-v8a`)** | `./android/build_android.sh` (`release-android`, Boa'sız) | **6.53 MiB** (`6.84 MB`), `0x4000` 16 KB, **23/23 JNI**, `0` C++ |
+| **Native `.so` (`x86_64`)** | `./android/build_android.sh` (`release-android`, Boa'sız) | **7.48 MiB** (`7.84 MB`), `0x4000` 16 KB, **23/23 JNI**, `0` C++ |
+| **Android Hibrit APK (`v0.4.0-webapis-test262`)** | `:app:assembleDebug` (dual-ABI, `versionCode=4`, `zipalign 16KB`) | **19.62 MiB** (`20.57 MB`, v2 Boa APK'dan **-6.78 MiB!**) |
 | **Resmi TC39 Test262 (17 Suite)** | `kestrel-test262 --root /home/antigravity/test262-cache` | **15.022 / 33.699 (%44.58 PASS)**, **0 panik**, **0 takılma** (`+5.354` test) |
 | **Zero `unsafe` (`kestrel-js`)** | `rg -n "unsafe" crates/kestrel-js/src/` | **0 `unsafe`** |
 | **Obsidian Brain Integrity** | `python3 scripts/verify_vault.py` | **0 kırık link, 0 yetim not** |
