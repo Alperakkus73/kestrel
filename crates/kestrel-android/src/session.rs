@@ -952,6 +952,19 @@ impl LiteRuntime {
                 }
             }
         }
+        let mut inline_decoded = 0usize;
+        for img_entry in dom.extract_images() {
+            if inline_decoded >= 8 {
+                break;
+            }
+            if img_entry.src.starts_with("data:image/") || img_entry.src.starts_with("DATA:image/") {
+                if let Some(img) = ImageCache::decode_data_url(&img_entry.src, Some(max_img_width)) {
+                    let key = resolve_url(&base_url, &img_entry.src);
+                    decoded_images.push((key, None, img));
+                    inline_decoded += 1;
+                }
+            }
+        }
 
         let css_strings: Vec<String> = bundle
             .stylesheets

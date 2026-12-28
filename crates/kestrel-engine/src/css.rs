@@ -62,8 +62,14 @@ pub enum PseudoClass {
     OnlyChild,
     Empty,
     Link,
+    /// CSS Selectors Level 4 `:defined` — true for standard HTML elements (no `-` in tag name).
+    Defined,
     NthChild(i32, i32), // a*n + b
-    Not(Box<CompoundSelector>),
+    Not(Vec<CompoundSelector>),
+    Is {
+        selectors: Vec<CompoundSelector>,
+        zero_specificity: bool,
+    },
     /// Dynamic or unsupported pseudo-classes (`:hover`, `:focus`, `:active`, etc.) — false at rest.
     NeverAtRest,
 }
@@ -81,31 +87,34 @@ pub struct CompoundSelector {
 
 impl CompoundSelector {
     pub fn specificity(&self) -> Specificity {
-        let ids = u32::from(self.id.is_some());
+        let mut ids = u32::from(self.id.is_some());
         let mut classes = (self.classes.len() + self.attrs.len()) as u32;
         let mut tags = u32::from(self.tag.is_some()) + u32::from(self.has_pseudo_element);
         for p in &self.pseudos {
             match p {
-                PseudoClass::Not(inner) => {
-                    let s = inner.specificity();
-                    // `:not(...)` carries the specificity of its argument.
-                    classes += s.1;
-                    tags += s.2;
-                    // Add inner IDs below via return tuple.
-                    let _ = s.0;
+                PseudoClass::Not(list) => {
+                    if let Some(s) = list.iter().map(CompoundSelector::specificity).max() {
+                        ids += s.0;
+                        classes += s.1;
+                        tags += s.2;
+                    }
+                }
+                PseudoClass::Is {
+                    selectors,
+                    zero_specificity,
+                } => {
+                    if !*zero_specificity {
+                        if let Some(s) = selectors.iter().map(CompoundSelector::specificity).max() {
+                            ids += s.0;
+                            classes += s.1;
+                            tags += s.2;
+                        }
+                    }
                 }
                 _ => classes += 1,
             }
         }
-        let extra_ids: u32 = self
-            .pseudos
-            .iter()
-            .map(|p| match p {
-                PseudoClass::Not(inner) => inner.specificity().0,
-                _ => 0,
-            })
-            .sum();
-        Specificity(ids + extra_ids, classes, tags)
+        Specificity(ids, classes, tags)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -630,6 +639,22 @@ fn parse_compound(s: &str, i: &mut usize) -> Option<CompoundSelector> {
                             *i += 1;
                         }
                     }
+                    let parse_arg_compounds = |raw: Option<&str>| -> Vec<CompoundSelector> {
+                        let Some(inner_raw) = raw else {
+                            return Vec::new();
+                        };
+                        split_top_level(inner_raw, ',')
+                            .into_iter()
+                            .filter_map(|part| {
+                                let trimmed = part.trim();
+                                if trimmed.is_empty() {
+                                    return None;
+                                }
+                                let mut idx = 0;
+                                parse_compound(trimmed, &mut idx)
+                            })
+                            .collect()
+                    };
                     let pseudo = match pname.as_str() {
                         "root" => PseudoClass::Root,
                         "first-child" => PseudoClass::FirstChild,
@@ -637,23 +662,43 @@ fn parse_compound(s: &str, i: &mut usize) -> Option<CompoundSelector> {
                         "only-child" => PseudoClass::OnlyChild,
                         "empty" => PseudoClass::Empty,
                         "link" | "any-link" => PseudoClass::Link,
+                        "defined" => PseudoClass::Defined,
                         "nth-child" => arg
                             .as_deref()
                             .and_then(parse_nth_expr)
                             .map_or(PseudoClass::NeverAtRest, |(a, b)| PseudoClass::NthChild(a, b)),
                         "not" => {
-                            if let Some(inner_raw) = arg.as_deref() {
-                                let mut idx = 0;
-                                if let Some(inner) = parse_compound(inner_raw.trim(), &mut idx) {
-                                    PseudoClass::Not(Box::new(inner))
-                                } else {
-                                    PseudoClass::NeverAtRest
-                                }
-                            } else {
+                            let list = parse_arg_compounds(arg.as_deref());
+                            if list.is_empty() {
                                 PseudoClass::NeverAtRest
+                            } else {
+                                PseudoClass::Not(list)
                             }
                         }
-                        "before" | "after" | "first-line" | "first-letter" => {
+                        "is" => {
+                            let list = parse_arg_compounds(arg.as_deref());
+                            if list.is_empty() {
+                                PseudoClass::NeverAtRest
+                            } else {
+                                PseudoClass::Is {
+                                    selectors: list,
+                                    zero_specificity: false,
+                                }
+                            }
+                        }
+                        "where" => {
+                            let list = parse_arg_compounds(arg.as_deref());
+                            if list.is_empty() {
+                                PseudoClass::NeverAtRest
+                            } else {
+                                PseudoClass::Is {
+                                    selectors: list,
+                                    zero_specificity: true,
+                                }
+                            }
+                        }
+                        "before" | "after" | "first-line" | "first-letter" | "marker"
+                        | "backdrop" | "placeholder" => {
                             sel.has_pseudo_element = true;
                             matched_any = true;
                             continue;
@@ -934,6 +979,7 @@ fn matches_pseudo(dom: &ArenaDom, node: NodeId, el: &ElementData, pseudo: &Pseud
             _ => false,
         }),
         PseudoClass::Link => el.tag_name() == "a" && el.get_attr("href").is_some(),
+        PseudoClass::Defined => !el.tag_name().contains('-'),
         PseudoClass::NthChild(a, b) => {
             let mut idx = 1i32;
             let mut cur = prev_element_sibling(dom, node);
@@ -948,7 +994,10 @@ fn matches_pseudo(dom: &ArenaDom, node: NodeId, el: &ElementData, pseudo: &Pseud
                 (diff % *a == 0) && (diff / *a >= 0)
             }
         }
-        PseudoClass::Not(inner) => !matches_compound(dom, node, inner),
+        PseudoClass::Not(list) => !list.iter().any(|inner| matches_compound(dom, node, inner)),
+        PseudoClass::Is { selectors, .. } => {
+            selectors.iter().any(|inner| matches_compound(dom, node, inner))
+        }
         PseudoClass::NeverAtRest => false,
     }
 }
@@ -1256,13 +1305,15 @@ pub struct ComputedStyle {
     pub min_height: CssSize,
     pub max_width: CssSize,
     pub max_height: CssSize,
+    pub aspect_ratio: Option<f32>,
     pub box_sizing: BoxSizingMode,
     pub margin: Edges<CssSize>,
-    pub padding: Edges<f32>,
+    pub padding: Edges<CssSize>,
     pub border_width: Edges<f32>,
     pub border_color: Edges<Color>,
     pub border_radius: [f32; 4], // [tl, tr, br, bl]
     pub background_color: Color,
+    pub has_mask_image: bool,
     pub color: Color,
     pub font_size: f32,
     pub font_weight: u16,
@@ -1305,13 +1356,15 @@ impl Default for ComputedStyle {
             min_height: CssSize::Auto,
             max_width: CssSize::Auto,
             max_height: CssSize::Auto,
+            aspect_ratio: None,
             box_sizing: BoxSizingMode::BorderBox,
             margin: Edges::all(CssSize::Px(0.0)),
-            padding: Edges::all(0.0),
+            padding: Edges::all(CssSize::Px(0.0)),
             border_width: Edges::all(0.0),
             border_color: Edges::all(Color::TRANSPARENT),
             border_radius: [0.0; 4],
             background_color: Color::TRANSPARENT,
+            has_mask_image: false,
             color: Color::TEXT_PRIMARY,
             font_size: 16.0,
             font_weight: 400,
@@ -2114,6 +2167,13 @@ fn apply_declaration(
                 style.max_height = sz;
             }
         }
+        "aspect-ratio" => {
+            if val.eq_ignore_ascii_case("auto") {
+                style.aspect_ratio = None;
+            } else if let Some(r) = parse_aspect_ratio(val) {
+                style.aspect_ratio = Some(r);
+            }
+        }
         "box-sizing" => {
             style.box_sizing = match val.to_ascii_lowercase().as_str() {
                 "content-box" => BoxSizingMode::ContentBox,
@@ -2129,53 +2189,93 @@ fn apply_declaration(
                 style.margin = edges;
             }
         }
-        "margin-top" => {
+        "margin-top" | "margin-block-start" => {
             if let Some(v) = parse_size(val, ctx) {
                 style.margin.top = v;
             }
         }
-        "margin-right" => {
+        "margin-right" | "margin-inline-end" => {
             if let Some(v) = parse_size(val, ctx) {
                 style.margin.right = v;
             }
         }
-        "margin-bottom" => {
+        "margin-bottom" | "margin-block-end" => {
             if let Some(v) = parse_size(val, ctx) {
                 style.margin.bottom = v;
             }
         }
-        "margin-left" => {
+        "margin-left" | "margin-inline-start" => {
             if let Some(v) = parse_size(val, ctx) {
                 style.margin.left = v;
             }
         }
-        "padding" => {
-            let parts: Vec<f32> = val
+        "margin-inline" => {
+            let parts: Vec<CssSize> = val
                 .split_ascii_whitespace()
-                .filter_map(|t| parse_length_px(t, ctx).map(|v| v.max(0.0)))
+                .filter_map(|t| parse_size(t, ctx))
+                .collect();
+            if let Some(&first) = parts.first() {
+                style.margin.left = first;
+                style.margin.right = parts.get(1).copied().unwrap_or(first);
+            }
+        }
+        "margin-block" => {
+            let parts: Vec<CssSize> = val
+                .split_ascii_whitespace()
+                .filter_map(|t| parse_size(t, ctx))
+                .collect();
+            if let Some(&first) = parts.first() {
+                style.margin.top = first;
+                style.margin.bottom = parts.get(1).copied().unwrap_or(first);
+            }
+        }
+        "padding" => {
+            let parts: Vec<CssSize> = val
+                .split_ascii_whitespace()
+                .filter_map(|t| parse_padding_size(t, ctx))
                 .collect();
             if let Some(edges) = expand_4_sides(&parts) {
                 style.padding = edges;
             }
         }
-        "padding-top" => {
-            if let Some(v) = parse_length_px(val, ctx) {
-                style.padding.top = v.max(0.0);
+        "padding-top" | "padding-block-start" => {
+            if let Some(v) = parse_padding_size(val, ctx) {
+                style.padding.top = v;
             }
         }
-        "padding-right" => {
-            if let Some(v) = parse_length_px(val, ctx) {
-                style.padding.right = v.max(0.0);
+        "padding-right" | "padding-inline-end" => {
+            if let Some(v) = parse_padding_size(val, ctx) {
+                style.padding.right = v;
             }
         }
-        "padding-bottom" => {
-            if let Some(v) = parse_length_px(val, ctx) {
-                style.padding.bottom = v.max(0.0);
+        "padding-bottom" | "padding-block-end" => {
+            if let Some(v) = parse_padding_size(val, ctx) {
+                style.padding.bottom = v;
             }
         }
-        "padding-left" => {
-            if let Some(v) = parse_length_px(val, ctx) {
-                style.padding.left = v.max(0.0);
+        "padding-left" | "padding-inline-start" => {
+            if let Some(v) = parse_padding_size(val, ctx) {
+                style.padding.left = v;
+            }
+        }
+        "padding-inline" => {
+            let parts: Vec<CssSize> = val
+                .split_ascii_whitespace()
+                .filter_map(|t| parse_padding_size(t, ctx))
+                .collect();
+            if let Some(&first) = parts.first() {
+                style.padding.left = first;
+                style.padding.right = parts.get(1).copied().unwrap_or(first);
+            }
+        }
+        "padding-block" => {
+            let parts: Vec<CssSize> = val
+                .split_ascii_whitespace()
+                .filter_map(|t| parse_padding_size(t, ctx))
+                .collect();
+            if let Some(&first) = parts.first() {
+                style.padding.top = first;
+                style.padding.bottom = parts.get(1).copied().unwrap_or(first);
             }
         }
         "border" => {
@@ -2382,6 +2482,19 @@ fn apply_declaration(
                 style.opacity = op.clamp(0.0, 1.0);
             }
         }
+        "inset" => {
+            let parts: Vec<CssSize> = val
+                .split_ascii_whitespace()
+                .filter_map(|t| parse_size(t, ctx))
+                .collect();
+            if let Some(edges) = expand_4_sides(&parts) {
+                style.inset = edges;
+            }
+        }
+        "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
+            let lower = val.to_ascii_lowercase();
+            style.has_mask_image = !lower.trim().is_empty() && lower.trim() != "none";
+        }
         "visibility" => {
             style.visibility = match val.to_ascii_lowercase().as_str() {
                 "hidden" | "collapse" => VisibilityMode::Hidden,
@@ -2391,6 +2504,28 @@ fn apply_declaration(
         }
         _ => {}
     }
+}
+
+fn parse_padding_size(val: &str, ctx: ValueCtx) -> Option<CssSize> {
+    match parse_size(val, ctx)? {
+        CssSize::Px(v) => Some(CssSize::Px(v.max(0.0))),
+        CssSize::Percent(p) => Some(CssSize::Percent(p.max(0.0))),
+        CssSize::Auto => None,
+    }
+}
+
+fn parse_aspect_ratio(val: &str) -> Option<f32> {
+    let trimmed = val.trim();
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num = num_s.trim().parse::<f32>().ok()?;
+        let den = den_s.trim().parse::<f32>().ok()?;
+        if num > 0.0 && den > 0.0 {
+            return Some(num / den);
+        }
+        return None;
+    }
+    let ratio = trimmed.parse::<f32>().ok()?;
+    (ratio > 0.0 && ratio.is_finite()).then_some(ratio)
 }
 
 fn parse_align_mode(val: &str) -> Option<AlignMode> {

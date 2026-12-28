@@ -1200,3 +1200,86 @@ fn lockstep_differential_kestrel_js_vs_boa_full_dom_parity() {
     );
 }
 
+#[test]
+fn realworld_css_defined_percent_padding_aspect_ratio_and_mask_icon_regression() {
+    let html = r#"<!doctype html>
+    <html>
+      <head>
+        <style>
+          /* Reddit / WebComponent pattern: must NEVER hide standard HTML elements! */
+          :not(:defined):not(faceplate-tracker) { visibility: hidden; }
+          :where(.card) { width: 320px; }
+          /* BBC responsive 16:9 image wrapper */
+          .ratio-box { position: relative; height: 0; padding-bottom: 56.25%; overflow: hidden; }
+          .ratio-box img { width: 100%; height: auto; aspect-ratio: 16 / 9; }
+          .mask-icon { display: inline-block; width: 20px; height: 20px; background-color: #54595d; -webkit-mask-image: url(icon.svg); }
+        </style>
+      </head>
+      <body>
+        <div id="visible-msg">Visible Standard Element</div>
+        <custom-widget id="undef-custom">Hidden Custom Element</custom-widget>
+        <div class="card">
+          <div id="img-wrap" class="ratio-box">
+            <img id="hero" src="https://example.com/photo.jpg" alt="photo">
+          </div>
+          <h3 id="headline">News Headline Below Photo</h3>
+          <span id="icon" class="mask-icon"></span>
+        </div>
+      </body>
+    </html>"#;
+
+    let engine = BrowserEngine::new();
+    let page = engine.load_html(
+        "https://example.com/news",
+        html,
+        &[],
+        &[],
+        Viewport::new(400, 800, 2.0),
+    );
+
+    let msg_id = page.dom().get_element_by_id("visible-msg").unwrap();
+    let custom_id = page.dom().get_element_by_id("undef-custom").unwrap();
+    assert_eq!(
+        page.style_tree().get(msg_id).visibility,
+        kestrel_engine::css::VisibilityMode::Visible,
+        ":not(:defined) must NOT hide standard HTML <div>"
+    );
+    assert_eq!(
+        page.style_tree().get(custom_id).visibility,
+        kestrel_engine::css::VisibilityMode::Hidden,
+        ":not(:defined) should still hide unregistered custom elements containing '-'"
+    );
+
+    let wrap_id = page.dom().get_element_by_id("img-wrap").unwrap();
+    let headline_id = page.dom().get_element_by_id("headline").unwrap();
+    let wrap_rect = page.layout_result().node_rects[wrap_id.index()].expect("ratio-box rect");
+    let head_rect = page.layout_result().node_rects[headline_id.index()].expect("headline rect");
+    assert!(
+        wrap_rect.height >= 170.0,
+        "padding-bottom: 56.25% on 320px box must reserve ~180px height, got {}",
+        wrap_rect.height
+    );
+    assert!(
+        head_rect.y >= wrap_rect.y + wrap_rect.height - 1.0,
+        "Headline (y={}) must sit cleanly BELOW image wrapper (bottom={}), zero overlap!",
+        head_rect.y,
+        wrap_rect.y + wrap_rect.height
+    );
+
+    let icon_id = page.dom().get_element_by_id("icon").unwrap();
+    assert!(page.style_tree().get(icon_id).has_mask_image);
+    // Ensure the empty masked icon did NOT emit a solid #54595d fill rectangle.
+    let painted_gray_brick = page.display_list.commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            DisplayCommand::FillRect { color, .. }
+                if *color == Color::rgb(0x54, 0x59, 0x5d)
+        )
+    });
+    assert!(
+        !painted_gray_brick,
+        "Empty mask-image icon span must not paint an opaque gray brick"
+    );
+}
+
+

@@ -57,7 +57,10 @@ impl std::fmt::Debug for KestrelJsRuntime {
 impl KestrelJsRuntime {
     pub fn new(url: &str, viewport: Viewport, config: JsConfig) -> Self {
         let limits = JsLimits {
-            max_instructions: config.loop_iteration_limit.saturating_mul(200).max(500_000),
+            max_instructions: config
+                .loop_iteration_limit
+                .saturating_mul(40)
+                .clamp(500_000, 2_000_000),
             max_loop_iterations: config.loop_iteration_limit,
             max_call_depth: config.recursion_limit,
             max_stack_size: config.stack_size_limit,
@@ -131,6 +134,9 @@ impl KestrelJsRuntime {
     }
 
     pub fn eval_script_units(&mut self, dom: &mut ArenaDom, units: &[ScriptUnit]) -> JsExecReport {
+        const MAX_NAV_JS_WALL_MS: u128 = 450;
+        const MAX_SINGLE_SCRIPT_BYTES: usize = 512 * 1024;
+
         let start = Instant::now();
         let taken = std::mem::take(dom);
         let (max_ticks, window_ms, start_virtual_ms) =
@@ -151,9 +157,23 @@ impl KestrelJsRuntime {
         let mut last_value = String::new();
 
         for unit in units {
+            if start.elapsed().as_millis() >= MAX_NAV_JS_WALL_MS {
+                errors.push(format!(
+                    "JS navigation time budget ({MAX_NAV_JS_WALL_MS} ms) reached; remaining scripts deferred"
+                ));
+                break;
+            }
             match unit {
                 ScriptUnit::Classic(code) => {
                     if code.trim().is_empty() {
+                        continue;
+                    }
+                    if code.len() > MAX_SINGLE_SCRIPT_BYTES {
+                        errors.push(format!(
+                            "Skipped oversized script bundle ({} KiB > {} KiB mobile Lite cap)",
+                            code.len() / 1024,
+                            MAX_SINGLE_SCRIPT_BYTES / 1024
+                        ));
                         continue;
                     }
                     match self.engine.eval(code) {
@@ -169,6 +189,14 @@ impl KestrelJsRuntime {
                     if source.trim().is_empty() {
                         continue;
                     }
+                    if source.len() > MAX_SINGLE_SCRIPT_BYTES {
+                        errors.push(format!(
+                            "Skipped oversized module `{specifier}` ({} KiB > {} KiB mobile Lite cap)",
+                            source.len() / 1024,
+                            MAX_SINGLE_SCRIPT_BYTES / 1024
+                        ));
+                        continue;
+                    }
                     match self.engine.eval_module(specifier, source) {
                         Ok(_) => {
                             last_value = "undefined".to_owned();
@@ -181,13 +209,19 @@ impl KestrelJsRuntime {
             }
         }
 
-        errors.extend(dispatch_lifecycle_event(&mut self.engine, "DOMContentLoaded"));
-        errors.extend(dispatch_lifecycle_event(&mut self.engine, "load"));
-        errors.extend(web_apis::drain_event_loop(
-            &mut self.engine,
-            start_virtual_ms + window_ms,
-            max_ticks,
-        ));
+        if start.elapsed().as_millis() < MAX_NAV_JS_WALL_MS {
+            errors.extend(dispatch_lifecycle_event(&mut self.engine, "DOMContentLoaded"));
+        }
+        if start.elapsed().as_millis() < MAX_NAV_JS_WALL_MS {
+            errors.extend(dispatch_lifecycle_event(&mut self.engine, "load"));
+        }
+        if start.elapsed().as_millis() < MAX_NAV_JS_WALL_MS {
+            errors.extend(web_apis::drain_event_loop(
+                &mut self.engine,
+                start_virtual_ms + window_ms,
+                max_ticks,
+            ));
+        }
 
         let (updated_dom, console_logs, dom_mutated, local_storage) = {
             let host = self

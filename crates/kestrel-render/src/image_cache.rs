@@ -79,6 +79,26 @@ impl ImageCache {
         Ok(img)
     }
 
+    /// Decodes an inline `data:image/...;base64,<payload>` URI (up to 512 KiB encoded)
+    /// into premultiplied RGBA8888 [`ImageData`].
+    pub fn decode_data_url(data_url: &str, max_width: Option<u32>) -> Option<ImageData> {
+        const MAX_DATA_URL_BYTES: usize = 512 * 1024;
+        let trimmed = data_url.trim();
+        let rest = trimmed
+            .strip_prefix("data:")
+            .or_else(|| trimmed.strip_prefix("DATA:"))?;
+        let (meta, payload) = rest.split_once(',')?;
+        let meta_lower = meta.to_ascii_lowercase();
+        if !meta_lower.starts_with("image/") || !meta_lower.contains(";base64") {
+            return None;
+        }
+        if meta_lower.contains("svg") || payload.len() > MAX_DATA_URL_BYTES {
+            return None;
+        }
+        let decoded = decode_base64_inline(payload)?;
+        Self::decode_bytes(&decoded, max_width).ok()
+    }
+
     fn decode_bytes_internal(
         bytes: &[u8],
         max_width: Option<u32>,
@@ -380,4 +400,33 @@ pub fn unpremultiply_rgba_in_place(rgba: &mut [u8]) {
         px[1] = (((px[1] as u32 * 255) + (a32 / 2)) / a32).min(255) as u8;
         px[2] = (((px[2] as u32 * 255) + (a32 / 2)) / a32).min(255) as u8;
     }
+}
+
+fn decode_base64_inline(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }

@@ -540,14 +540,21 @@ fn build_taffy_node(
             }
 
             if tag == "img" {
-                let nat_w = el
+                let attr_w = el
                     .get_attr("width")
-                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
-                    .unwrap_or(120.0);
-                let nat_h = el
+                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+                let attr_h = el
                     .get_attr("height")
-                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
-                    .unwrap_or(80.0);
+                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+                let (nat_w, nat_h) = match (attr_w, attr_h, style.aspect_ratio) {
+                    (Some(w), Some(h), _) => (w, h),
+                    (Some(w), None, Some(r)) => (w, (w / r).max(1.0)),
+                    (None, Some(h), Some(r)) => ((h * r).max(1.0), h),
+                    (None, None, Some(r)) => (320.0, (320.0 / r).max(1.0)),
+                    (Some(w), None, None) => (w, (w / 1.5).max(1.0)),
+                    (None, Some(h), None) => ((h * 1.5).max(1.0), h),
+                    (None, None, None) => (120.0, 80.0),
+                };
                 let mut tstyle = to_taffy_style(style, false);
                 tstyle.item_is_replaced = true;
                 let tid = taffy
@@ -821,6 +828,7 @@ fn to_taffy_style(s: &ComputedStyle, in_flex_or_grid: bool) -> Style {
             width: to_dim(s.max_width),
             height: to_dim(s.max_height),
         },
+        aspect_ratio: s.aspect_ratio,
         margin: TaffyRect {
             top: to_lpa(s.margin.top),
             right: to_lpa(s.margin.right),
@@ -828,10 +836,10 @@ fn to_taffy_style(s: &ComputedStyle, in_flex_or_grid: bool) -> Style {
             left: to_lpa(s.margin.left),
         },
         padding: TaffyRect {
-            top: LengthPercentage::length(s.padding.top),
-            right: LengthPercentage::length(s.padding.right),
-            bottom: LengthPercentage::length(s.padding.bottom),
-            left: LengthPercentage::length(s.padding.left),
+            top: to_lp(s.padding.top),
+            right: to_lp(s.padding.right),
+            bottom: to_lp(s.padding.bottom),
+            left: to_lp(s.padding.left),
         },
         border: TaffyRect {
             top: LengthPercentage::length(s.border_width.top),
@@ -872,6 +880,14 @@ fn to_dim(sz: CssSize) -> Dimension {
         CssSize::Auto => Dimension::auto(),
         CssSize::Px(v) => Dimension::length(v),
         CssSize::Percent(p) => Dimension::percent(p),
+    }
+}
+
+fn to_lp(sz: CssSize) -> LengthPercentage {
+    match sz {
+        CssSize::Auto => LengthPercentage::length(0.0),
+        CssSize::Px(v) => LengthPercentage::length(v.max(0.0)),
+        CssSize::Percent(p) => LengthPercentage::percent(p.max(0.0)),
     }
 }
 

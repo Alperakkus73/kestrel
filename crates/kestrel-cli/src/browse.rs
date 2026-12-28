@@ -173,6 +173,20 @@ pub async fn load_url_into_engine(
             images_loaded += 1;
         }
     }
+    let mut inline_decoded = 0usize;
+    for img_entry in page.dom().extract_images() {
+        if inline_decoded >= 8 {
+            break;
+        }
+        if img_entry.src.starts_with("data:image/") || img_entry.src.starts_with("DATA:image/") {
+            if let Some(decoded) = ImageCache::decode_data_url(&img_entry.src, max_img_width) {
+                let key = kestrel_engine::resolve_url(&page.base_url, &img_entry.src);
+                images.insert(key, decoded);
+                images_loaded += 1;
+                inline_decoded += 1;
+            }
+        }
+    }
 
     Ok(LoadedPageContext {
         page,

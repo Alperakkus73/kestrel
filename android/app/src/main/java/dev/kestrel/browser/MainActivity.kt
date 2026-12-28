@@ -297,6 +297,15 @@ class MainActivity :
         tab.isHibernated = false
         tab.blockedCount = 0
 
+        if (tab.liteMode && requiresFullWebEngine(url)) {
+            tab.liteMode = false
+            Toast.makeText(
+                this,
+                "Web+Shield (Tam Web + Rust Kalkan) — video/SPA uyumluluğu",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+
         syncTabMetaToRustAsync(tab)
 
         if (tab.liteMode) {
@@ -546,6 +555,37 @@ class MainActivity :
 
             val tab = tabManager.activeTab()
             if (navResult != null) {
+                val isOwnShieldBlock =
+                    navResult.error?.contains("Blocked by Kestrel", ignoreCase = true) == true
+                val hitWafOrGate = !isOwnShieldBlock &&
+                    tab.liteMode &&
+                    navResult.url.startsWith("http", ignoreCase = true) &&
+                    (
+                        navResult.statusCode == 403 ||
+                            navResult.statusCode == 401 ||
+                            navResult.statusCode == 503 ||
+                            navResult.url.contains("supported_browsers", ignoreCase = true)
+                        )
+                if (hitWafOrGate) {
+                    val healedUrl = unwrapSupportedBrowsersRedirect(navResult.url)
+                    tab.liteMode = false
+                    tab.url = healedUrl
+                    tab.title = healedUrl
+                    tab.savedWebViewState = null
+                    tab.isHibernated = false
+                    syncTabMetaToRustAsync(tab)
+                    releaseLiteResourcesAsync()
+                    showFullWebSurface()
+                    fullWebController.loadUrl(healedUrl, desktop = tab.desktopMode)
+                    syncChromeForActiveTab()
+                    Toast.makeText(
+                        this,
+                        "WAF/SPA algılandı — Web+Shield (Tam Web + Rust Kalkan) ile açılıyor",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    return@runOnUiThread
+                }
+
                 if (navResult.url.isNotBlank()) tab.url = navResult.url
                 if (navResult.title.isNotBlank()) tab.title = navResult.title
                 navResult.canGoBack?.let { tab.canGoBack = it }
@@ -1478,6 +1518,17 @@ class MainActivity :
         override fun getItemCount(): Int = items.size
     }
 
+    private fun requiresFullWebEngine(url: String): Boolean {
+        val host = try {
+            Uri.parse(url).host?.lowercase(Locale.US)?.trimEnd('.')
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return FULL_WEB_REQUIRED_SUFFIXES.any { suffix ->
+            host == suffix || host.endsWith(".$suffix")
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "kestrel_browser_prefs"
         private const val KEY_SEARCH_PROVIDER = "search_provider"
@@ -1489,5 +1540,36 @@ class MainActivity :
 
         // Matches ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW (10) without compileSdk 35 deprecation warning
         private const val TRIM_LEVEL_FOREGROUND_LOW = 10
+
+        // Heavy video/MSE/WebComponent/WAF-gated apps that auto-promote to Web+Shield
+        // (Full Web + <500 ns Native Rust AdBlock & Cosmetic Shield) unless manually forced to Lite.
+        private val FULL_WEB_REQUIRED_SUFFIXES = listOf(
+            "youtube.com",
+            "youtu.be",
+            "reddit.com",
+            "redd.it",
+            "x.com",
+            "twitter.com",
+            "instagram.com",
+            "tiktok.com",
+            "twitch.tv",
+            "netflix.com",
+            "spotify.com",
+            "discord.com",
+            "facebook.com",
+            "messenger.com",
+            "whatsapp.com",
+            "mail.google.com",
+            "docs.google.com",
+            "drive.google.com",
+            "maps.google.com",
+            "chatgpt.com",
+            "claude.ai",
+            "linkedin.com",
+            "amazon.com",
+            "amazon.com.tr",
+            "trendyol.com",
+            "hepsiburada.com",
+        )
     }
 }

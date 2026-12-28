@@ -146,7 +146,8 @@ fn paint_box(
         }
         NodeKind::Element(el) => {
             let tag = el.tag_name();
-            if visible && !b.rect.is_empty() {
+            let skip_unmasked_icon = style.has_mask_image && b.children.is_empty();
+            if visible && !b.rect.is_empty() && !skip_unmasked_icon {
                 paint_box_decoration(b.rect, style, opacity, dl);
             }
 
