@@ -134,6 +134,8 @@ pub struct JsEngine {
     pub promise_proto: ObjId,
     pub map_proto: ObjId,
     pub set_proto: ObjId,
+    pub weak_map_proto: ObjId,
+    pub weak_set_proto: ObjId,
     pub regexp_proto: ObjId,
     pub date_proto: ObjId,
     pub array_buffer_proto: ObjId,
@@ -231,6 +233,12 @@ impl JsEngine {
         let set_proto = heap
             .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
             .expect("initial set_proto");
+        let weak_map_proto = heap
+            .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
+            .expect("initial weak_map_proto");
+        let weak_set_proto = heap
+            .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
+            .expect("initial weak_set_proto");
         let regexp_proto = heap
             .alloc_object(JsObject::new_dict(Some(object_proto), ObjectKind::Ordinary))
             .expect("initial regexp_proto");
@@ -284,6 +292,8 @@ impl JsEngine {
             promise_proto,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
             regexp_proto,
             date_proto,
             array_buffer_proto,
@@ -642,6 +652,8 @@ impl JsEngine {
             self.promise_proto,
             self.map_proto,
             self.set_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
             self.regexp_proto,
             self.date_proto,
             self.array_buffer_proto,
@@ -1244,6 +1256,8 @@ impl JsEngine {
                     ObjectKind::Promise(_) => "[object Promise]".to_owned(),
                     ObjectKind::Map { .. } => "[object Map]".to_owned(),
                     ObjectKind::Set { .. } => "[object Set]".to_owned(),
+                    ObjectKind::WeakMap { .. } => "[object WeakMap]".to_owned(),
+                    ObjectKind::WeakSet { .. } => "[object WeakSet]".to_owned(),
                     _ => "[object Object]".to_owned(),
                 };
             }

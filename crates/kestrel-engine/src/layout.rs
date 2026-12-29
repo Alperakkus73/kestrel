@@ -354,6 +354,7 @@ impl LayoutEngine {
             &mut node_map,
             true,
             false,
+            None,
         ) {
             Some(id) => id,
             None => {
@@ -427,6 +428,36 @@ fn is_inline_display(d: DisplayMode) -> bool {
     matches!(d, DisplayMode::Inline | DisplayMode::InlineBlock)
 }
 
+fn collect_composed_children(
+    dom: &ArenaDom,
+    node_id: NodeId,
+    active_shadow_host: Option<NodeId>,
+) -> Vec<(NodeId, Option<NodeId>)> {
+    let (iter_parent, child_host) = if let Some(sr) = dom.shadow_root(node_id) {
+        (sr, Some(node_id))
+    } else {
+        (node_id, active_shadow_host)
+    };
+    let mut out = Vec::new();
+    for c in dom.children(iter_parent) {
+        let is_slot = dom
+            .node(c)
+            .as_element()
+            .is_some_and(|el| el.tag_name() == "slot");
+        if is_slot {
+            if let Some(host) = child_host {
+                for slotted in dom.assigned_slot_nodes(host, c) {
+                    out.push((slotted, active_shadow_host));
+                }
+                continue;
+            }
+        }
+        out.push((c, child_host));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_taffy_node(
     dom: &ArenaDom,
     styles: &StyleTree,
@@ -435,6 +466,7 @@ fn build_taffy_node(
     mappings: &mut Vec<BuildMapping>,
     is_root: bool,
     in_flex_or_grid: bool,
+    shadow_host: Option<NodeId>,
 ) -> Option<TaffyNodeId> {
     let style = styles.get(node_id);
     if style.display == DisplayMode::None {
@@ -445,7 +477,9 @@ fn build_taffy_node(
         NodeKind::Document | NodeKind::DocumentFragment => {
             let mut children = Vec::new();
             for c in dom.children(node_id) {
-                if let Some(tid) = build_taffy_node(dom, styles, c, taffy, mappings, false, false) {
+                if let Some(tid) =
+                    build_taffy_node(dom, styles, c, taffy, mappings, false, false, shadow_host)
+                {
                     children.push(tid);
                 }
             }
@@ -518,7 +552,7 @@ fn build_taffy_node(
         NodeKind::Element(el) => {
             let tag = el.tag_name();
 
-            // Special replaced elements: <img>, <br>, <input>, <textarea>
+            // Special replaced elements: <img>, <video>, <audio>, <br>, <input>, <textarea>
             if tag == "br" {
                 let tid = taffy
                     .new_leaf_with_context(
@@ -574,6 +608,40 @@ fn build_taffy_node(
                 return Some(tid);
             }
 
+            if tag == "video" || tag == "audio" {
+                let attr_w = el
+                    .get_attr("width")
+                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+                let attr_h = el
+                    .get_attr("height")
+                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+                let (nat_w, nat_h) = if tag == "audio" {
+                    (attr_w.unwrap_or(320.0), attr_h.unwrap_or(48.0))
+                } else {
+                    let ratio = style.aspect_ratio.unwrap_or(16.0 / 9.0);
+                    let w = attr_w.unwrap_or(360.0);
+                    let h = attr_h.unwrap_or_else(|| (w / ratio).max(1.0));
+                    (w, h)
+                };
+                let mut tstyle = to_taffy_style(style, false);
+                tstyle.item_is_replaced = true;
+                let tid = taffy
+                    .new_leaf_with_context(
+                        tstyle,
+                        LeafContext::Image {
+                            natural_width: nat_w,
+                            natural_height: nat_h,
+                        },
+                    )
+                    .ok()?;
+                mappings.push(BuildMapping {
+                    taffy_id: tid,
+                    dom_node: Some(node_id),
+                    text: None,
+                });
+                return Some(tid);
+            }
+
             if tag == "input" || tag == "textarea" {
                 let label = el
                     .get_attr("value")
@@ -605,15 +673,15 @@ fn build_taffy_node(
             let is_container_flex_or_grid =
                 matches!(style.display, DisplayMode::Flex | DisplayMode::Grid);
 
-            // Build children. For Block containers that hold multiple consecutive inline/text
-            // siblings, wrap each multi-item inline run in an anonymous wrapping flex-row so
-            // inline tags like `<p>Click <a href>here</a> now</p>` flow horizontally!
-            let raw_children: Vec<NodeId> = dom.children(node_id).collect();
+            // Build children (composing ShadowRoot + `<slot>` projections when present).
+            // For Block containers that hold multiple consecutive inline/text siblings, wrap each
+            // multi-item inline run in an anonymous wrapping flex-row so inline tags flow horizontally!
+            let raw_children = collect_composed_children(dom, node_id, shadow_host);
             let mut taffy_children: Vec<TaffyNodeId> = Vec::new();
 
             if style.display == DisplayMode::Block && !is_root {
                 let mut inline_run: Vec<TaffyNodeId> = Vec::new();
-                for c in raw_children {
+                for (c, c_host) in raw_children {
                     let c_style = styles.get(c);
                     if c_style.display == DisplayMode::None {
                         continue;
@@ -627,7 +695,7 @@ fn build_taffy_node(
                     };
 
                     if let Some(tid) =
-                        build_taffy_node(dom, styles, c, taffy, mappings, false, false)
+                        build_taffy_node(dom, styles, c, taffy, mappings, false, false, c_host)
                     {
                         if c_is_inline {
                             inline_run.push(tid);
@@ -639,7 +707,7 @@ fn build_taffy_node(
                 }
                 flush_inline_run(&mut inline_run, &mut taffy_children, taffy, mappings);
             } else {
-                for c in raw_children {
+                for (c, c_host) in raw_children {
                     if let Some(tid) = build_taffy_node(
                         dom,
                         styles,
@@ -648,6 +716,7 @@ fn build_taffy_node(
                         mappings,
                         false,
                         is_container_flex_or_grid,
+                        c_host,
                     ) {
                         taffy_children.push(tid);
                     }

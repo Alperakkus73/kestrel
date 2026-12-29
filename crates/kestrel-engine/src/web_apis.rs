@@ -134,50 +134,21 @@ pub(crate) struct WebApiState {
     pub abort_controllers: HashMap<u64, ObjId>,
     pub observers: HashMap<u64, MutationObserverData>,
     pub observer_microtask_scheduled: bool,
-    // Shared prototypes (GC-rooted once on engine construction)
-    pub url_proto: ObjId,
-    pub usp_proto: ObjId,
-    pub headers_proto: ObjId,
-    pub response_proto: ObjId,
-    pub request_proto: ObjId,
-    pub abort_signal_proto: ObjId,
-    pub abort_controller_proto: ObjId,
-    pub event_proto: ObjId,
-    pub custom_event_proto: ObjId,
-    pub mutation_observer_proto: ObjId,
+    // Lazily materialized shared prototypes (0 bytes until first access/instantiation!)
+    pub url_proto: Option<ObjId>,
+    pub usp_proto: Option<ObjId>,
+    pub headers_proto: Option<ObjId>,
+    pub response_proto: Option<ObjId>,
+    pub request_proto: Option<ObjId>,
+    pub abort_signal_proto: Option<ObjId>,
+    pub abort_controller_proto: Option<ObjId>,
+    pub event_proto: Option<ObjId>,
+    pub custom_event_proto: Option<ObjId>,
+    pub mutation_observer_proto: Option<ObjId>,
 }
 
 impl WebApiState {
-    pub(crate) fn new(engine: &mut JsEngine, url: &str, config: &JsConfig) -> Result<Self, JsError> {
-        let url_proto = build_url_prototype(engine)?;
-        let usp_proto = build_usp_prototype(engine)?;
-        let headers_proto = build_headers_prototype(engine)?;
-        let response_proto = build_response_prototype(engine)?;
-        let request_proto = build_request_prototype(engine)?;
-        let abort_signal_proto = build_abort_signal_prototype(engine)?;
-        let abort_controller_proto = build_abort_controller_prototype(engine)?;
-        let event_proto = build_event_prototype(engine)?;
-        let custom_event_proto = engine.alloc_object(kestrel_js::JsObject::new_dict(
-            Some(event_proto),
-            ObjectKind::Ordinary,
-        ))?;
-        let mutation_observer_proto = build_mutation_observer_prototype(engine)?;
-
-        for proto in [
-            url_proto,
-            usp_proto,
-            headers_proto,
-            response_proto,
-            request_proto,
-            abort_signal_proto,
-            abort_controller_proto,
-            event_proto,
-            custom_event_proto,
-            mutation_observer_proto,
-        ] {
-            engine.add_gc_root(proto);
-        }
-
+    pub(crate) fn new(_engine: &mut JsEngine, url: &str, config: &JsConfig) -> Result<Self, JsError> {
         Ok(Self {
             page_url: url.to_owned(),
             fetch_handler: config.fetch_handler.clone(),
@@ -196,16 +167,16 @@ impl WebApiState {
             abort_controllers: HashMap::new(),
             observers: HashMap::new(),
             observer_microtask_scheduled: false,
-            url_proto,
-            usp_proto,
-            headers_proto,
-            response_proto,
-            request_proto,
-            abort_signal_proto,
-            abort_controller_proto,
-            event_proto,
-            custom_event_proto,
-            mutation_observer_proto,
+            url_proto: None,
+            usp_proto: None,
+            headers_proto: None,
+            response_proto: None,
+            request_proto: None,
+            abort_signal_proto: None,
+            abort_controller_proto: None,
+            event_proto: None,
+            custom_event_proto: None,
+            mutation_observer_proto: None,
         })
     }
 
@@ -215,6 +186,140 @@ impl WebApiState {
         self.next_handle_tag += 1;
         tag
     }
+}
+
+fn ensure_url_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.url_proto))? {
+        return Ok(p);
+    }
+    let p = build_url_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.url_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_usp_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.usp_proto))? {
+        return Ok(p);
+    }
+    let p = build_usp_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.usp_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_headers_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.headers_proto))? {
+        return Ok(p);
+    }
+    let p = build_headers_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.headers_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_response_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.response_proto))? {
+        return Ok(p);
+    }
+    let p = build_response_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.response_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_request_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.request_proto))? {
+        return Ok(p);
+    }
+    let p = build_request_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.request_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_abort_signal_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.abort_signal_proto))? {
+        return Ok(p);
+    }
+    let p = build_abort_signal_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.abort_signal_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_abort_controller_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.abort_controller_proto))? {
+        return Ok(p);
+    }
+    let p = build_abort_controller_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.abort_controller_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_event_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.event_proto))? {
+        return Ok(p);
+    }
+    let p = build_event_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.event_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_custom_event_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.custom_event_proto))? {
+        return Ok(p);
+    }
+    let ev_proto = ensure_event_proto(eng)?;
+    let p = eng.alloc_object(kestrel_js::JsObject::new_dict(
+        Some(ev_proto),
+        ObjectKind::Ordinary,
+    ))?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.custom_event_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
+}
+
+fn ensure_mutation_observer_proto(eng: &mut JsEngine) -> Result<ObjId, JsError> {
+    if let Some(p) = with_host(eng, |h| Ok(h.web.mutation_observer_proto))? {
+        return Ok(p);
+    }
+    let p = build_mutation_observer_prototype(eng)?;
+    eng.add_gc_root(p);
+    with_host_mut(eng, |h| {
+        h.web.mutation_observer_proto = Some(p);
+        Ok(())
+    })?;
+    Ok(p)
 }
 
 // ============================================================================
@@ -271,14 +376,14 @@ pub(crate) fn wrap_fetch_module_loader(handler: Arc<dyn FetchHandler>) -> Box<dy
 // Global Installation
 // ============================================================================
 
-fn install_ctor(
+fn build_ctor_obj(
     engine: &mut JsEngine,
     name: &str,
     arity: u16,
     proto: ObjId,
     ctor_fn: kestrel_js::StaticNativeFn,
 ) -> Result<ObjId, JsError> {
-    let ctor = engine.register_static_fn(name, arity, 0, ctor_fn)?;
+    let ctor = engine.register_static_ctor(name, arity, 0, ctor_fn)?;
     let proto_k = engine.interner.well_known.prototype;
     let ctor_k = engine.interner.well_known.constructor;
     engine.define_own_data(
@@ -293,97 +398,183 @@ fn install_ctor(
         JsValue::from_obj_id(ctor),
         PropFlags::DATA_NON_ENUM,
     );
-    engine.set_global(name, JsValue::from_obj_id(ctor));
     Ok(ctor)
 }
 
+const LAZY_WEB_URL: u64 = 1;
+const LAZY_WEB_USP: u64 = 2;
+const LAZY_WEB_HEADERS: u64 = 3;
+const LAZY_WEB_REQUEST: u64 = 4;
+const LAZY_WEB_RESPONSE: u64 = 5;
+const LAZY_WEB_ABORT_SIGNAL: u64 = 6;
+const LAZY_WEB_ABORT_CONTROLLER: u64 = 7;
+const LAZY_WEB_EVENT: u64 = 8;
+const LAZY_WEB_CUSTOM_EVENT: u64 = 9;
+const LAZY_WEB_MUTATION_OBSERVER: u64 = 10;
+const LAZY_WEB_PERFORMANCE: u64 = 11;
+
+fn lazy_web_name(tag: u64) -> &'static str {
+    match tag {
+        LAZY_WEB_URL => "URL",
+        LAZY_WEB_USP => "URLSearchParams",
+        LAZY_WEB_HEADERS => "Headers",
+        LAZY_WEB_REQUEST => "Request",
+        LAZY_WEB_RESPONSE => "Response",
+        LAZY_WEB_ABORT_SIGNAL => "AbortSignal",
+        LAZY_WEB_ABORT_CONTROLLER => "AbortController",
+        LAZY_WEB_EVENT => "Event",
+        LAZY_WEB_CUSTOM_EVENT => "CustomEvent",
+        LAZY_WEB_MUTATION_OBSERVER => "MutationObserver",
+        LAZY_WEB_PERFORMANCE => "performance",
+        _ => "",
+    }
+}
+
+fn lazy_web_global_set(
+    eng: &mut JsEngine,
+    _: JsValue,
+    args: &[JsValue],
+    tag: u64,
+) -> Result<JsValue, JsError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = eng.interner.intern(lazy_web_name(tag));
+    eng.define_own_data(eng.global, key, val, PropFlags::DATA_DEFAULT);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn lazy_web_global_get(
+    eng: &mut JsEngine,
+    _: JsValue,
+    _: &[JsValue],
+    tag: u64,
+) -> Result<JsValue, JsError> {
+    let val = match tag {
+        LAZY_WEB_URL => {
+            let p = ensure_url_proto(eng)?;
+            let c = build_ctor_obj(eng, "URL", 1, p, url_ctor_fn)?;
+            eng.define_method(c, "canParse", 1, url_static_can_parse)?;
+            JsValue::from_obj_id(c)
+        }
+        LAZY_WEB_USP => {
+            let p = ensure_usp_proto(eng)?;
+            JsValue::from_obj_id(build_ctor_obj(eng, "URLSearchParams", 0, p, usp_ctor_fn)?)
+        }
+        LAZY_WEB_HEADERS => {
+            let p = ensure_headers_proto(eng)?;
+            JsValue::from_obj_id(build_ctor_obj(eng, "Headers", 0, p, headers_ctor_fn)?)
+        }
+        LAZY_WEB_REQUEST => {
+            let p = ensure_request_proto(eng)?;
+            JsValue::from_obj_id(build_ctor_obj(eng, "Request", 1, p, request_ctor_fn)?)
+        }
+        LAZY_WEB_RESPONSE => {
+            let p = ensure_response_proto(eng)?;
+            let c = build_ctor_obj(eng, "Response", 0, p, response_ctor_fn)?;
+            eng.define_method(c, "json", 1, response_static_json)?;
+            JsValue::from_obj_id(c)
+        }
+        LAZY_WEB_ABORT_SIGNAL => {
+            let p = ensure_abort_signal_proto(eng)?;
+            let c = build_ctor_obj(eng, "AbortSignal", 0, p, |_, _, _, _| {
+                Err(JsError::TypeError("Illegal constructor".into()))
+            })?;
+            eng.define_method(c, "abort", 0, abort_signal_static_abort)?;
+            JsValue::from_obj_id(c)
+        }
+        LAZY_WEB_ABORT_CONTROLLER => {
+            let p = ensure_abort_controller_proto(eng)?;
+            JsValue::from_obj_id(build_ctor_obj(
+                eng,
+                "AbortController",
+                0,
+                p,
+                abort_controller_ctor_fn,
+            )?)
+        }
+        LAZY_WEB_EVENT => {
+            let p = ensure_event_proto(eng)?;
+            JsValue::from_obj_id(build_ctor_obj(eng, "Event", 1, p, event_ctor_fn)?)
+        }
+        LAZY_WEB_CUSTOM_EVENT => {
+            let p = ensure_custom_event_proto(eng)?;
+            JsValue::from_obj_id(build_ctor_obj(
+                eng,
+                "CustomEvent",
+                1,
+                p,
+                custom_event_ctor_fn,
+            )?)
+        }
+        LAZY_WEB_MUTATION_OBSERVER => {
+            let p = ensure_mutation_observer_proto(eng)?;
+            JsValue::from_obj_id(build_ctor_obj(
+                eng,
+                "MutationObserver",
+                1,
+                p,
+                mutation_observer_ctor_fn,
+            )?)
+        }
+        LAZY_WEB_PERFORMANCE => {
+            let perf = eng.alloc_dict_object()?;
+            eng.define_method(perf, "now", 0, |e, _, _, _| {
+                let ms = with_host(e, |h| Ok(h.web.virtual_now_ms))?;
+                Ok(JsValue::from_f64(ms))
+            })?;
+            let to_k = eng.interner.intern("timeOrigin");
+            eng.define_own_data(perf, to_k, JsValue::from_f64(0.0), PropFlags::DATA_DEFAULT);
+            JsValue::from_obj_id(perf)
+        }
+        _ => JsValue::UNDEFINED,
+    };
+    let key = eng.interner.intern(lazy_web_name(tag));
+    eng.define_own_data(eng.global, key, val, PropFlags::DATA_DEFAULT);
+    Ok(val)
+}
+
 pub(crate) fn install_web_apis(engine: &mut JsEngine) -> Result<(), JsError> {
-    let (
-        url_proto,
-        usp_proto,
-        headers_proto,
-        response_proto,
-        request_proto,
-        abort_signal_proto,
-        abort_controller_proto,
-        event_proto,
-        custom_event_proto,
-        mutation_observer_proto,
-    ) = with_host(engine, |h| {
-        Ok((
-            h.web.url_proto,
-            h.web.usp_proto,
-            h.web.headers_proto,
-            h.web.response_proto,
-            h.web.request_proto,
-            h.web.abort_signal_proto,
-            h.web.abort_controller_proto,
-            h.web.event_proto,
-            h.web.custom_event_proto,
-            h.web.mutation_observer_proto,
-        ))
-    })?;
-
-    // 1. URL & URLSearchParams
-    let url_ctor = install_ctor(engine, "URL", 1, url_proto, url_ctor_fn)?;
-    engine.define_method(url_ctor, "canParse", 1, url_static_can_parse)?;
-    install_ctor(engine, "URLSearchParams", 0, usp_proto, usp_ctor_fn)?;
-
-    // 2. Timers, rAF, performance, atob, btoa, structuredClone
+    // 1. Lightweight direct global functions (`setTimeout`, `rAF`, `fetch`, `atob`/`btoa`, `structuredClone`)
+    let clear_timer = engine.register_static_fn("clearTimeout", 1, 0, native_clear_timer)?;
+    engine.set_global("clearTimeout", JsValue::from_obj_id(clear_timer));
+    engine.set_global("clearInterval", JsValue::from_obj_id(clear_timer));
+    engine.set_global("cancelAnimationFrame", JsValue::from_obj_id(clear_timer));
     for &(name, arity, tag, func) in &[
         ("setTimeout", 2u16, 0u64, native_set_timeout as kestrel_js::StaticNativeFn),
-        ("clearTimeout", 1, 0, native_clear_timer),
         ("setInterval", 2, 1, native_set_timeout),
-        ("clearInterval", 1, 0, native_clear_timer),
         ("requestAnimationFrame", 1, 0, native_raf),
-        ("cancelAnimationFrame", 1, 0, native_clear_timer),
         ("atob", 1, 0, native_atob),
         ("btoa", 1, 0, native_btoa),
         ("structuredClone", 1, 0, native_structured_clone),
+        ("fetch", 1, 0, native_fetch),
     ] {
         let f = engine.register_static_fn(name, arity, tag, func)?;
         engine.set_global(name, JsValue::from_obj_id(f));
     }
 
-    let perf = engine.alloc_dict_object()?;
-    engine.define_method(perf, "now", 0, |eng, _, _, _| {
-        let ms = with_host(eng, |h| Ok(h.web.virtual_now_ms))?;
-        Ok(JsValue::from_f64(ms))
-    })?;
-    let to_k = engine.interner.intern("timeOrigin");
-    engine.define_own_data(perf, to_k, JsValue::from_f64(0.0), PropFlags::DATA_DEFAULT);
-    engine.set_global("performance", JsValue::from_obj_id(perf));
-
-    // 3. Headers, Request, Response, AbortSignal, AbortController, fetch
-    install_ctor(engine, "Headers", 0, headers_proto, headers_ctor_fn)?;
-    install_ctor(engine, "Request", 1, request_proto, request_ctor_fn)?;
-    let resp_ctor = install_ctor(engine, "Response", 0, response_proto, response_ctor_fn)?;
-    engine.define_method(resp_ctor, "json", 1, response_static_json)?;
-    let sig_ctor = install_ctor(engine, "AbortSignal", 0, abort_signal_proto, |_, _, _, _| {
-        Err(JsError::TypeError("Illegal constructor".into()))
-    })?;
-    engine.define_method(sig_ctor, "abort", 0, abort_signal_static_abort)?;
-    install_ctor(
-        engine,
-        "AbortController",
-        0,
-        abort_controller_proto,
-        abort_controller_ctor_fn,
-    )?;
-
-    let fetch_fn = engine.register_static_fn("fetch", 1, 0, native_fetch)?;
-    engine.set_global("fetch", JsValue::from_obj_id(fetch_fn));
-
-    // 4. Event, CustomEvent, MutationObserver
-    install_ctor(engine, "Event", 1, event_proto, event_ctor_fn)?;
-    install_ctor(engine, "CustomEvent", 1, custom_event_proto, custom_event_ctor_fn)?;
-    install_ctor(
-        engine,
-        "MutationObserver",
-        1,
-        mutation_observer_proto,
-        mutation_observer_ctor_fn,
-    )?;
+    // 2. Heavy Web Platform constructors & `performance` as lazy self-replacing globals
+    //    (0 prototype or method allocations until first access or instantiation!)
+    let g = engine.global;
+    for tag in [
+        LAZY_WEB_URL,
+        LAZY_WEB_USP,
+        LAZY_WEB_HEADERS,
+        LAZY_WEB_REQUEST,
+        LAZY_WEB_RESPONSE,
+        LAZY_WEB_ABORT_SIGNAL,
+        LAZY_WEB_ABORT_CONTROLLER,
+        LAZY_WEB_EVENT,
+        LAZY_WEB_CUSTOM_EVENT,
+        LAZY_WEB_MUTATION_OBSERVER,
+        LAZY_WEB_PERFORMANCE,
+    ] {
+        engine.define_accessor(
+            g,
+            lazy_web_name(tag),
+            tag,
+            Some(lazy_web_global_get),
+            Some(lazy_web_global_set),
+        )?;
+    }
 
     Ok(())
 }
@@ -524,11 +715,12 @@ fn url_ctor_fn(
         .filter(|v| !v.is_undefined())
         .map(|&v| eng.value_to_string(v));
     let parsed = parse_url_with_base(&input, base.as_deref())?;
-    let (tag, proto) = with_host_mut(eng, |h| {
+    let tag = with_host_mut(eng, |h| {
         let tag = h.web.alloc_tag();
         h.web.url_store.insert(tag, parsed);
-        Ok((tag, h.web.url_proto))
+        Ok(tag)
     })?;
+    let proto = ensure_url_proto(eng)?;
     let oid = eng.alloc_host_object(tag, HOST_KIND_URL, Some(proto))?;
     Ok(JsValue::from_obj_id(oid))
 }
@@ -757,7 +949,7 @@ fn url_get_search_params(
     _: u64,
 ) -> Result<JsValue, JsError> {
     let url_tag = extract_host_tag(eng, this, HOST_KIND_URL, "URL")?;
-    let (usp_tag, usp_proto) = with_host_mut(eng, |h| {
+    let usp_tag = with_host_mut(eng, |h| {
         let entries: Vec<(String, String)> = h
             .web
             .url_store
@@ -776,8 +968,9 @@ fn url_get_search_params(
                 parent_url_tag: Some(url_tag),
             },
         );
-        Ok((tag, h.web.usp_proto))
+        Ok(tag)
     })?;
+    let usp_proto = ensure_usp_proto(eng)?;
     let oid = eng.alloc_host_object(usp_tag, HOST_KIND_USP, Some(usp_proto))?;
     Ok(JsValue::from_obj_id(oid))
 }
@@ -882,7 +1075,7 @@ fn usp_ctor_fn(
         }
     }
 
-    let (tag, proto) = with_host_mut(eng, |h| {
+    let tag = with_host_mut(eng, |h| {
         let tag = h.web.alloc_tag();
         h.web.usp_store.insert(
             tag,
@@ -891,8 +1084,9 @@ fn usp_ctor_fn(
                 parent_url_tag: None,
             },
         );
-        Ok((tag, h.web.usp_proto))
+        Ok(tag)
     })?;
+    let proto = ensure_usp_proto(eng)?;
     let oid = eng.alloc_host_object(tag, HOST_KIND_USP, Some(proto))?;
     Ok(JsValue::from_obj_id(oid))
 }
@@ -1622,11 +1816,12 @@ fn alloc_headers_obj(
     for (k, v) in entries {
         headers_push_entry(&mut normalized, k, v);
     }
-    let (tag, proto) = with_host_mut(eng, |h| {
+    let tag = with_host_mut(eng, |h| {
         let tag = h.web.alloc_tag();
         h.web.headers_store.insert(tag, normalized);
-        Ok((tag, h.web.headers_proto))
+        Ok(tag)
     })?;
+    let proto = ensure_headers_proto(eng)?;
     eng.alloc_host_object(tag, HOST_KIND_HEADERS, Some(proto))
 }
 
@@ -1779,7 +1974,7 @@ fn alloc_abort_signal(eng: &mut JsEngine, aborted: bool, reason: JsValue) -> Res
     if let Some(oid) = reason.as_obj_id() {
         eng.add_gc_root(oid);
     }
-    let (tag, proto) = with_host_mut(eng, |h| {
+    let tag = with_host_mut(eng, |h| {
         let tag = h.web.alloc_tag();
         h.web.abort_signals.insert(
             tag,
@@ -1790,8 +1985,9 @@ fn alloc_abort_signal(eng: &mut JsEngine, aborted: bool, reason: JsValue) -> Res
                 onabort: JsValue::NULL,
             },
         );
-        Ok((tag, h.web.abort_signal_proto))
+        Ok(tag)
     })?;
+    let proto = ensure_abort_signal_proto(eng)?;
     let oid = eng.alloc_host_object(tag, HOST_KIND_ABORT_SIGNAL, Some(proto))?;
     eng.add_gc_root(oid);
     Ok(oid)
@@ -1818,11 +2014,12 @@ fn abort_controller_ctor_fn(
     _: u64,
 ) -> Result<JsValue, JsError> {
     let sig = alloc_abort_signal(eng, false, JsValue::UNDEFINED)?;
-    let (tag, proto) = with_host_mut(eng, |h| {
+    let tag = with_host_mut(eng, |h| {
         let tag = h.web.alloc_tag();
         h.web.abort_controllers.insert(tag, sig);
-        Ok((tag, h.web.abort_controller_proto))
+        Ok(tag)
     })?;
+    let proto = ensure_abort_controller_proto(eng)?;
     let oid = eng.alloc_host_object(tag, HOST_KIND_ABORT_CONTROLLER, Some(proto))?;
     Ok(JsValue::from_obj_id(oid))
 }
@@ -2078,7 +2275,7 @@ fn request_ctor_fn(
 
     let headers_obj = alloc_headers_obj(eng, headers_list)?;
     eng.add_gc_root(headers_obj);
-    let (tag, proto) = with_host_mut(eng, |h| {
+    let tag = with_host_mut(eng, |h| {
         let tag = h.web.alloc_tag();
         h.web.request_store.insert(
             tag,
@@ -2090,8 +2287,9 @@ fn request_ctor_fn(
                 body,
             },
         );
-        Ok((tag, h.web.request_proto))
+        Ok(tag)
     })?;
+    let proto = ensure_request_proto(eng)?;
     let oid = eng.alloc_host_object(tag, HOST_KIND_REQUEST, Some(proto))?;
     Ok(JsValue::from_obj_id(oid))
 }
@@ -2203,7 +2401,7 @@ fn alloc_response_obj(
 ) -> Result<ObjId, JsError> {
     let headers_obj = alloc_headers_obj(eng, headers_list)?;
     eng.add_gc_root(headers_obj);
-    let (tag, proto) = with_host_mut(eng, |h| {
+    let tag = with_host_mut(eng, |h| {
         let tag = h.web.alloc_tag();
         h.web.response_store.insert(
             tag,
@@ -2216,8 +2414,9 @@ fn alloc_response_obj(
                 body_used: false,
             },
         );
-        Ok((tag, h.web.response_proto))
+        Ok(tag)
     })?;
+    let proto = ensure_response_proto(eng)?;
     eng.alloc_host_object(tag, HOST_KIND_RESPONSE, Some(proto))
 }
 
@@ -2589,13 +2788,11 @@ fn create_event_instance(
     detail: JsValue,
     is_custom: bool,
 ) -> Result<JsValue, JsError> {
-    let proto = with_host(eng, |h| {
-        Ok(if is_custom {
-            h.web.custom_event_proto
-        } else {
-            h.web.event_proto
-        })
-    })?;
+    let proto = if is_custom {
+        ensure_custom_event_proto(eng)?
+    } else {
+        ensure_event_proto(eng)?
+    };
     let oid = eng.alloc_object(kestrel_js::JsObject::new(Some(proto), ObjectKind::Ordinary))?;
     let type_v = eng.alloc_string_val(ev_type.to_owned())?;
     let tk = eng.interner.intern("type");
@@ -2848,7 +3045,8 @@ fn mutation_observer_ctor_fn(
         .filter(|_| eng.is_callable(cb_val))
         .ok_or_else(|| JsError::TypeError("MutationObserver requires a callback function".into()))?;
     eng.add_gc_root(cb_oid);
-    let (tag, proto) = with_host_mut(eng, |h| Ok((h.web.alloc_tag(), h.web.mutation_observer_proto)))?;
+    let proto = ensure_mutation_observer_proto(eng)?;
+    let tag = with_host_mut(eng, |h| Ok(h.web.alloc_tag()))?;
     let obs_oid = eng.alloc_host_object(tag, HOST_KIND_MUTATION_OBSERVER, Some(proto))?;
     eng.add_gc_root(obs_oid);
     with_host_mut(eng, |h| {

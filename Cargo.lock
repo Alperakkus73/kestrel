@@ -1762,6 +1762,7 @@ dependencies = [
  "kestrel-js",
  "kestrel-types",
  "markup5ever",
+ "serde_json",
  "taffy",
  "tendril",
  "tracing",

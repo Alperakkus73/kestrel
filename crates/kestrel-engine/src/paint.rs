@@ -7,14 +7,34 @@ use crate::css::{ComputedStyle, CssTextAlign, DisplayMode, OverflowMode, StyleTr
 use crate::dom::{resolve_url, ArenaDom, NodeId, NodeKind};
 use crate::layout::{wrap_text_lines, LayoutBox, LayoutResult, TextMeasurer};
 
-/// Interactive tap target tracked alongside [`DisplayList`] for hit-testing both
-/// `<a href>` hyperlinks and JavaScript `click` event handlers.
+/// Playable HTML5 `<video>` / `<audio>` tap metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTarget {
+    pub src: String,
+    pub poster: String,
+    pub title: String,
+}
+
+/// Interactive HTML `<input>` / `<textarea>` form control metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputTarget {
+    pub name: String,
+    pub value: String,
+    pub placeholder: String,
+    pub form_action: String,
+    pub form_method: String,
+}
+
+/// Interactive tap target tracked alongside [`DisplayList`] for hit-testing `<a href>` hyperlinks,
+/// JavaScript `click` listeners, HTML5 `<video>`/`<audio>` players, and `<input>` form controls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InteractiveHitbox {
     pub rect: Rect,
     pub node_id: NodeId,
     pub href: Option<String>,
     pub has_js_click: bool,
+    pub media: Option<MediaTarget>,
+    pub input: Option<InputTarget>,
 }
 
 /// Output of the paint stage.
@@ -93,6 +113,54 @@ fn node_has_click_handler(dom: &ArenaDom, node_id: NodeId) -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn resolve_media_src(dom: &ArenaDom, node_id: NodeId, base_url: &str) -> String {
+    if let Some(el) = dom.node(node_id).as_element() {
+        if let Some(raw) = el.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+            return resolve_url(base_url, raw);
+        }
+    }
+    for child in dom.children(node_id) {
+        if let Some(cel) = dom.node(child).as_element() {
+            if cel.tag_name() == "source" {
+                if let Some(raw) = cel.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                    return resolve_url(base_url, raw);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn find_enclosing_form(dom: &ArenaDom, node_id: NodeId, base_url: &str) -> (String, String) {
+    let mut cur = dom.parent(node_id);
+    let mut hops = 0usize;
+    while let Some(id) = cur {
+        hops += 1;
+        if hops > 64 {
+            break;
+        }
+        if let Some(el) = dom.node(id).as_element() {
+            if el.tag_name() == "form" {
+                let action = el
+                    .get_attr("action")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| resolve_url(base_url, raw))
+                    .unwrap_or_else(|| base_url.to_owned());
+                let method = el
+                    .get_attr("method")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|m| m.to_ascii_uppercase())
+                    .unwrap_or_else(|| "GET".to_owned());
+                return (action, method);
+            }
+        }
+        cur = dom.parent(id);
+    }
+    (base_url.to_owned(), "GET".to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
     b: &LayoutBox,
@@ -162,7 +230,10 @@ fn paint_box(
                 dl.push(DisplayCommand::PushClip { rect: b.rect });
             }
 
-            // Replaced elements: <img> and <input>/<textarea>.
+            // Replaced elements: <img>, <video>/<audio>, and <input>/<textarea>.
+            let mut media_target: Option<MediaTarget> = None;
+            let mut input_target: Option<InputTarget> = None;
+
             if visible && tag == "img" && !b.content_rect.is_empty() {
                 let raw_src = el.get_attr("src").unwrap_or("");
                 let image_key = resolve_url(base_url, raw_src);
@@ -182,6 +253,110 @@ fn paint_box(
                     natural_width,
                     natural_height,
                 });
+            } else if visible && (tag == "video" || tag == "audio") && !b.content_rect.is_empty() {
+                let media_src = resolve_media_src(dom, node_id, base_url);
+                let poster_key = el
+                    .get_attr("poster")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| resolve_url(base_url, raw))
+                    .unwrap_or_default();
+                let media_title = el
+                    .get_attr("title")
+                    .or_else(|| el.get_attr("data-title"))
+                    .unwrap_or(if tag == "audio" { "Ses Oynat" } else { "Video" })
+                    .to_owned();
+                let duration_label = el.get_attr("data-duration").unwrap_or("");
+
+                if !poster_key.is_empty() {
+                    dl.push(DisplayCommand::DrawImage {
+                        rect: b.content_rect,
+                        image_key: poster_key.clone(),
+                        alt: media_title.clone(),
+                        natural_width: b.content_rect.width.round().max(1.0) as u32,
+                        natural_height: b.content_rect.height.round().max(1.0) as u32,
+                    });
+                }
+
+                // Subtle bottom scrim + centered crimson Play pill button.
+                let scrim_h = (b.content_rect.height * 0.28).clamp(24.0, 56.0);
+                dl.push(DisplayCommand::FillRect {
+                    rect: Rect::new(
+                        b.content_rect.x,
+                        b.content_rect.bottom() - scrim_h,
+                        b.content_rect.width,
+                        scrim_h,
+                    ),
+                    color: apply_opacity(Color::rgba(0, 0, 0, 135), opacity),
+                });
+
+                let pill_w = 136.0f32.min((b.content_rect.width - 16.0).max(60.0));
+                let pill_h = 42.0f32.min((b.content_rect.height - 8.0).max(28.0));
+                let pill_x = b.content_rect.x + (b.content_rect.width - pill_w) * 0.5;
+                let pill_y = b.content_rect.y + (b.content_rect.height - pill_h) * 0.5;
+                let has_stream = !media_src.is_empty();
+                let pill_color = if has_stream {
+                    Color::rgba(230, 33, 23, 240)
+                } else {
+                    Color::rgba(60, 64, 67, 230)
+                };
+                dl.push(DisplayCommand::BorderRadius {
+                    rect: Rect::new(pill_x, pill_y, pill_w, pill_h),
+                    radii: [21.0; 4],
+                    fill: Some(apply_opacity(pill_color, opacity)),
+                    stroke: Some((apply_opacity(Color::rgba(255, 255, 255, 180), opacity), 1.5)),
+                });
+                let label = if has_stream { "▶ OYNAT" } else { "▶ VIDEO" };
+                let label_w = measurer.measure_width(label, 14.0, 700, false);
+                dl.push(DisplayCommand::DrawText {
+                    rect: Rect::new(
+                        pill_x + ((pill_w - label_w) * 0.5).max(8.0),
+                        pill_y + (pill_h - 18.0) * 0.5,
+                        label_w.min(pill_w),
+                        18.0,
+                    ),
+                    text: label.to_owned(),
+                    color: apply_opacity(Color::WHITE, opacity),
+                    font_size: 14.0,
+                    font_weight: 700,
+                    italic: false,
+                    underline: false,
+                    monospace: false,
+                    line_height: 18.0,
+                });
+
+                if !duration_label.is_empty() {
+                    let dur_w = (measurer.measure_width(duration_label, 12.0, 700, false) + 12.0)
+                        .clamp(38.0, 84.0);
+                    let dur_h = 22.0f32;
+                    let dur_x = (b.content_rect.right() - dur_w - 8.0).max(b.content_rect.x + 4.0);
+                    let dur_y = (b.content_rect.bottom() - dur_h - 8.0).max(b.content_rect.y + 4.0);
+                    dl.push(DisplayCommand::BorderRadius {
+                        rect: Rect::new(dur_x, dur_y, dur_w, dur_h),
+                        radii: [4.0; 4],
+                        fill: Some(apply_opacity(Color::rgba(0, 0, 0, 210), opacity)),
+                        stroke: None,
+                    });
+                    dl.push(DisplayCommand::DrawText {
+                        rect: Rect::new(dur_x + 6.0, dur_y + 3.0, (dur_w - 8.0).max(16.0), 16.0),
+                        text: duration_label.to_owned(),
+                        color: apply_opacity(Color::WHITE, opacity),
+                        font_size: 12.0,
+                        font_weight: 700,
+                        italic: false,
+                        underline: false,
+                        monospace: false,
+                        line_height: 16.0,
+                    });
+                }
+
+                if has_stream {
+                    media_target = Some(MediaTarget {
+                        src: media_src,
+                        poster: poster_key,
+                        title: media_title,
+                    });
+                }
             } else if visible && (tag == "input" || tag == "textarea") && !b.content_rect.is_empty()
             {
                 if let Some(ref text) = b.text {
@@ -196,11 +371,30 @@ fn paint_box(
                         paint_text_lines(b.content_rect, text, &text_style, opacity, measurer, dl);
                     }
                 }
+                let input_type = el
+                    .get_attr("type")
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "text".to_owned());
+                let is_text_input = tag == "textarea"
+                    || matches!(
+                        input_type.as_str(),
+                        "" | "text" | "search" | "url" | "email" | "tel" | "number" | "password"
+                    );
+                if is_text_input {
+                    let (form_action, form_method) = find_enclosing_form(dom, node_id, base_url);
+                    input_target = Some(InputTarget {
+                        name: el.get_attr("name").unwrap_or("q").to_owned(),
+                        value: el.get_attr("value").unwrap_or("").to_owned(),
+                        placeholder: el.get_attr("placeholder").unwrap_or("Ara...").to_owned(),
+                        form_action,
+                        form_method,
+                    });
+                }
             }
 
-            // Determine link / click hitbox metadata for this element.
+            // Determine link / media / input / click hitbox metadata for this element.
             // Push BEFORE recursing into children so reverse hit-testing (`.rev()`) selects
-            // innermost / topmost nested links or buttons first!
+            // innermost / topmost nested interactive targets first!
             let own_href = if tag == "a" {
                 el.get_attr("href")
                     .map(str::trim)
@@ -213,7 +407,36 @@ fn paint_box(
             let title_attr = el.get_attr("title").map(ToOwned::to_owned);
 
             if visible && !b.rect.is_empty() {
-                if let Some(ref href) = own_href {
+                if let Some(media) = media_target {
+                    dl.push(DisplayCommand::LinkHitbox {
+                        rect: b.rect,
+                        href: media.src.clone(),
+                        title: Some(media.title.clone()),
+                    });
+                    hitboxes.push(InteractiveHitbox {
+                        rect: b.rect,
+                        node_id,
+                        href: None,
+                        has_js_click,
+                        media: Some(media),
+                        input: None,
+                    });
+                } else if let Some(input) = input_target {
+                    let input_href = format!("kestrel-input://{}", node_id.0);
+                    dl.push(DisplayCommand::LinkHitbox {
+                        rect: b.rect,
+                        href: input_href,
+                        title: Some(input.placeholder.clone()),
+                    });
+                    hitboxes.push(InteractiveHitbox {
+                        rect: b.rect,
+                        node_id,
+                        href: None,
+                        has_js_click,
+                        media: None,
+                        input: Some(input),
+                    });
+                } else if let Some(ref href) = own_href {
                     dl.push(DisplayCommand::LinkHitbox {
                         rect: b.rect,
                         href: href.clone(),
@@ -224,6 +447,8 @@ fn paint_box(
                         node_id,
                         href: Some(href.clone()),
                         has_js_click,
+                        media: None,
+                        input: None,
                     });
                 } else if has_js_click {
                     let event_href = format!("kestrel-event://click/{}", node_id.0);
@@ -237,6 +462,8 @@ fn paint_box(
                         node_id,
                         href: inherited_link.map(|(_, h)| h.to_owned()),
                         has_js_click: true,
+                        media: None,
+                        input: None,
                     });
                 }
             }

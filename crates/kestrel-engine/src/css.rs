@@ -979,7 +979,9 @@ fn matches_pseudo(dom: &ArenaDom, node: NodeId, el: &ElementData, pseudo: &Pseud
             _ => false,
         }),
         PseudoClass::Link => el.tag_name() == "a" && el.get_attr("href").is_some(),
-        PseudoClass::Defined => !el.tag_name().contains('-'),
+        PseudoClass::Defined => {
+            !el.tag_name().contains('-') || dom.is_custom_element_defined(el.tag_name())
+        }
         PseudoClass::NthChild(a, b) => {
             let mut idx = 1i32;
             let mut cur = prev_element_sibling(dom, node);
@@ -1451,6 +1453,9 @@ input, textarea, select { display: inline-block; padding: 8px 10px; border: 1px 
 input[type="hidden"] { display: none; }
 button { display: inline-block; padding: 8px 14px; border: 1px solid #dadce0; border-radius: 6px; background-color: #f1f3f4; color: #202124; font-size: 15px; font-weight: 600; text-align: center; }
 img { display: inline-block; max-width: 100%; }
+video { display: block; width: 100%; aspect-ratio: 16 / 9; background-color: #0f0f0f; border-radius: 8px; }
+audio { display: block; width: 100%; min-height: 44px; background-color: #181818; border-radius: 8px; }
+template { display: none; }
 br { display: block; }
 "#;
 
@@ -1921,6 +1926,10 @@ fn style_subtree(
         let _ = explicit_line_height;
     } else if matches!(dom.node(node).kind, NodeKind::Text(_)) {
         style.display = DisplayMode::Inline;
+    } else if matches!(dom.node(node).kind, NodeKind::DocumentFragment)
+        && dom.shadow_host(node).is_some()
+    {
+        style.display = DisplayMode::Block;
     } else {
         style.display = DisplayMode::None;
     }
@@ -1932,6 +1941,52 @@ fn style_subtree(
     }
 
     let child_vars = local_vars_owned.as_ref().unwrap_or(parent_vars);
+
+    // If this element hosts an attached ShadowRoot, compute encapsulated styles for
+    // the shadow tree (UA rules + any <style> blocks inside the shadow root).
+    if let Some(sr) = dom.shadow_root(node) {
+        let shadow_css_blocks = dom.extract_shadow_stylesheets(sr);
+        let shadow_sheets: Vec<Stylesheet> = shadow_css_blocks
+            .iter()
+            .map(|css| parse_stylesheet(css))
+            .collect();
+        let mut sr_flat: Vec<FlattenedRule<'_>> = Vec::with_capacity(64);
+        let mut sr_order = 0u32;
+        flatten_rules(
+            &user_agent_stylesheet().rules,
+            &media,
+            false,
+            &mut sr_order,
+            &mut sr_flat,
+        );
+        for sheet in &shadow_sheets {
+            flatten_rules(&sheet.rules, &media, true, &mut sr_order, &mut sr_flat);
+        }
+        let mut sr_by_tag: AHashMap<&str, Vec<usize>> = AHashMap::new();
+        let mut sr_universal: Vec<usize> = Vec::new();
+        for (idx, rule) in sr_flat.iter().enumerate() {
+            if let Some(last) = rule.selector.parts.last() {
+                if let Some(ref tag) = last.tag {
+                    sr_by_tag.entry(tag.as_str()).or_default().push(idx);
+                } else {
+                    sr_universal.push(idx);
+                }
+            }
+        }
+        style_subtree(
+            dom,
+            sr,
+            &style,
+            child_vars,
+            root_font_size,
+            media,
+            &sr_flat,
+            &sr_by_tag,
+            &sr_universal,
+            out,
+        );
+    }
+
     for child in dom.children(node) {
         style_subtree(
             dom,

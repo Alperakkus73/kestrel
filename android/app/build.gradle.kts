@@ -12,8 +12,8 @@ android {
         applicationId = "dev.kestrel.browser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.5.0-site-fixes"
+        versionCode = 7
+        versionName = "0.6.0-lite-youtube-spa"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

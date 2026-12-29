@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::mem::size_of;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use html5ever::interface::tree_builder::{
     ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink,
 };
@@ -267,6 +267,9 @@ pub struct ArenaDom {
     nodes: Vec<DomNode>,
     id_index: AHashMap<String, NodeId>,
     template_contents: AHashMap<u32, NodeId>,
+    shadow_roots: AHashMap<u32, NodeId>,
+    shadow_hosts: AHashMap<u32, NodeId>,
+    defined_custom_elements: AHashSet<String>,
     pub doctype: Option<DoctypeInfo>,
     pub quirks_mode: QuirksMode,
     pub parse_error_count: u32,
@@ -287,6 +290,9 @@ impl ArenaDom {
             nodes,
             id_index: AHashMap::new(),
             template_contents: AHashMap::new(),
+            shadow_roots: AHashMap::new(),
+            shadow_hosts: AHashMap::new(),
+            defined_custom_elements: AHashSet::new(),
             doctype: None,
             quirks_mode: QuirksMode::NoQuirks,
             parse_error_count: 0,
@@ -417,6 +423,9 @@ impl ArenaDom {
         }
         self.id_index.shrink_to_fit();
         self.template_contents.shrink_to_fit();
+        self.shadow_roots.shrink_to_fit();
+        self.shadow_hosts.shrink_to_fit();
+        self.defined_custom_elements.shrink_to_fit();
         if let Some(ref mut dt) = self.doctype {
             dt.name.shrink_to_fit();
             dt.public_id.shrink_to_fit();
@@ -446,6 +455,12 @@ impl ArenaDom {
             total += k.capacity();
         }
         total += self.template_contents.capacity() * (size_of::<u32>() + size_of::<NodeId>() + 8);
+        total += self.shadow_roots.capacity() * (size_of::<u32>() + size_of::<NodeId>() + 8);
+        total += self.shadow_hosts.capacity() * (size_of::<u32>() + size_of::<NodeId>() + 8);
+        total += self.defined_custom_elements.capacity() * (size_of::<String>() + 8);
+        for k in &self.defined_custom_elements {
+            total += k.capacity();
+        }
         if let Some(dt) = &self.doctype {
             total += dt.name.capacity() + dt.public_id.capacity() + dt.system_id.capacity();
         }
@@ -483,14 +498,19 @@ impl ArenaDom {
         ChildrenIter { dom: self, next }
     }
 
-    /// Returns true if `id` is currently connected to the root `Document`.
+    /// Returns true if `id` is currently connected to the root `Document`
+    /// (traversing across Shadow DOM host boundaries per WHATWG DOM).
     pub fn is_connected(&self, mut id: NodeId) -> bool {
         if id == self.document() {
             return true;
         }
         let mut hops = 0usize;
         let max_hops = self.nodes.len();
-        while let Some(p) = self.parent(id) {
+        loop {
+            let next_parent = self.parent(id).or_else(|| self.shadow_host(id));
+            let Some(p) = next_parent else {
+                return false;
+            };
             if p == self.document() {
                 return true;
             }
@@ -500,18 +520,276 @@ impl ArenaDom {
                 return false;
             }
         }
-        false
     }
 
     /// Creates a new detached HTML element node.
     pub fn create_element(&mut self, tag: &str) -> NodeId {
         let lower = tag.trim().to_ascii_lowercase();
+        let is_template = lower == "template";
         let data = ElementData {
             tag: LocalName::from(lower),
             ns: ns!(html),
             attrs: Vec::new(),
         };
-        self.alloc_node(DomNode::new(NodeKind::Element(data), 0))
+        let id = self.alloc_node(DomNode::new(NodeKind::Element(data), 0));
+        if is_template {
+            let frag = self.alloc_node(DomNode::new(NodeKind::DocumentFragment, 0));
+            self.template_contents.insert(id.0, frag);
+        }
+        id
+    }
+
+    /// Creates a new detached namespaced element node (e.g. SVG / MathML / HTML).
+    pub fn create_element_ns(&mut self, ns_uri: &str, tag: &str) -> NodeId {
+        let ns_val = if ns_uri.contains("svg") {
+            ns!(svg)
+        } else if ns_uri.contains("MathML") || ns_uri.contains("mathml") {
+            ns!(mathml)
+        } else {
+            ns!(html)
+        };
+        let normalized_tag = if ns_val == ns!(html) {
+            tag.trim().to_ascii_lowercase()
+        } else {
+            tag.trim().to_owned()
+        };
+        let is_template = ns_val == ns!(html) && normalized_tag == "template";
+        let data = ElementData {
+            tag: LocalName::from(normalized_tag),
+            ns: ns_val,
+            attrs: Vec::new(),
+        };
+        let id = self.alloc_node(DomNode::new(NodeKind::Element(data), 0));
+        if is_template {
+            let frag = self.alloc_node(DomNode::new(NodeKind::DocumentFragment, 0));
+            self.template_contents.insert(id.0, frag);
+        }
+        id
+    }
+
+    /// Creates a new detached `DocumentFragment` node.
+    pub fn create_document_fragment(&mut self) -> NodeId {
+        self.alloc_node(DomNode::new(NodeKind::DocumentFragment, 0))
+    }
+
+    /// Creates a new detached comment node.
+    pub fn create_comment(&mut self, text: impl Into<String>) -> NodeId {
+        self.alloc_node(DomNode::new(NodeKind::Comment(text.into()), 0))
+    }
+
+    /// Returns the `DocumentFragment` content node of a `<template>` element, if any.
+    #[inline]
+    pub fn template_content(&self, template_id: NodeId) -> Option<NodeId> {
+        self.template_contents.get(&template_id.0).copied()
+    }
+
+    /// Attaches a `ShadowRoot` (`DocumentFragment`) to `host`, returning its [`NodeId`].
+    /// If `host` already has a shadow root, returns the existing one.
+    pub fn attach_shadow(&mut self, host: NodeId) -> NodeId {
+        if let Some(&existing) = self.shadow_roots.get(&host.0) {
+            return existing;
+        }
+        let sr = self.alloc_node(DomNode::new(NodeKind::DocumentFragment, 0));
+        self.shadow_roots.insert(host.0, sr);
+        self.shadow_hosts.insert(sr.0, host);
+        sr
+    }
+
+    /// Returns the attached `ShadowRoot` of `host`, if any.
+    #[inline]
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.shadow_roots.get(&host.0).copied()
+    }
+
+    /// Returns the shadow host element for a `ShadowRoot` node, if `node` is a shadow root.
+    #[inline]
+    pub fn shadow_host(&self, shadow_root: NodeId) -> Option<NodeId> {
+        self.shadow_hosts.get(&shadow_root.0).copied()
+    }
+
+    /// Records a custom element tag name as defined (for CSS `:defined` matching).
+    pub fn register_custom_element(&mut self, tag: &str) {
+        self.defined_custom_elements.insert(tag.to_ascii_lowercase());
+    }
+
+    /// Returns true if `tag` was registered via `customElements.define(...)`.
+    #[inline]
+    pub fn is_custom_element_defined(&self, tag: &str) -> bool {
+        self.defined_custom_elements
+            .contains(&tag.to_ascii_lowercase())
+    }
+
+    /// Collects all inline `<style>` blocks inside a `ShadowRoot` subtree.
+    pub fn extract_shadow_stylesheets(&self, shadow_root: NodeId) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![shadow_root];
+        while let Some(id) = stack.pop() {
+            let n = self.node(id);
+            if let Some(el) = n.as_element() {
+                if el.tag_name() == "style" {
+                    let css = self.text_content(id);
+                    if !css.trim().is_empty() {
+                        out.push(css);
+                    }
+                }
+            }
+            let mut child = n.last_child();
+            while let Some(c) = child {
+                stack.push(c);
+                child = self.nodes[c.index()].prev_sibling();
+            }
+        }
+        out
+    }
+
+    /// Resolves slotted light-DOM children from `host` for a `<slot>` element.
+    /// Falls back to `<slot>`'s own children if no matching light children exist.
+    pub fn assigned_slot_nodes(&self, host: NodeId, slot_node: NodeId) -> Vec<NodeId> {
+        let slot_name = self
+            .get_attribute(slot_node, "name")
+            .map(str::trim)
+            .unwrap_or("");
+        let mut assigned = Vec::new();
+        for child in self.children(host) {
+            match &self.node(child).kind {
+                NodeKind::Element(el) => {
+                    let child_slot = el.get_attr("slot").map(str::trim).unwrap_or("");
+                    if child_slot == slot_name {
+                        assigned.push(child);
+                    }
+                }
+                NodeKind::Text(_) if slot_name.is_empty() => {
+                    assigned.push(child);
+                }
+                _ => {}
+            }
+        }
+        if assigned.is_empty() {
+            self.children(slot_node).collect()
+        } else {
+            assigned
+        }
+    }
+
+    /// Appends `child` to `parent`, expanding `DocumentFragment` children per WHATWG DOM.
+    /// Returns the list of actually inserted child `NodeId`s.
+    pub fn append_node_or_fragment(&mut self, parent: NodeId, child: NodeId) -> Vec<NodeId> {
+        if matches!(self.get(child).map(|n| &n.kind), Some(NodeKind::DocumentFragment))
+            && self.shadow_host(child).is_none()
+        {
+            let kids: Vec<NodeId> = self.children(child).collect();
+            for &k in &kids {
+                self.append_child(parent, k);
+            }
+            kids
+        } else {
+            self.append_child(parent, child);
+            vec![child]
+        }
+    }
+
+    /// Inserts `new_child` before `ref_child` (or appends if `ref_child` is `None`),
+    /// expanding `DocumentFragment` children per WHATWG DOM.
+    pub fn insert_node_or_fragment_before(
+        &mut self,
+        parent: NodeId,
+        new_child: NodeId,
+        ref_child: Option<NodeId>,
+    ) -> Vec<NodeId> {
+        let Some(sibling) = ref_child else {
+            return self.append_node_or_fragment(parent, new_child);
+        };
+        if self.parent(sibling) != Some(parent) {
+            return self.append_node_or_fragment(parent, new_child);
+        }
+        if matches!(
+            self.get(new_child).map(|n| &n.kind),
+            Some(NodeKind::DocumentFragment)
+        ) && self.shadow_host(new_child).is_none()
+        {
+            let kids: Vec<NodeId> = self.children(new_child).collect();
+            for &k in &kids {
+                self.insert_before(sibling, k);
+            }
+            kids
+        } else {
+            self.insert_before(sibling, new_child);
+            vec![new_child]
+        }
+    }
+
+    /// Replaces `old_child` under `parent` with `new_child` (expanding `DocumentFragment`).
+    pub fn replace_child(
+        &mut self,
+        parent: NodeId,
+        new_child: NodeId,
+        old_child: NodeId,
+    ) -> Vec<NodeId> {
+        if self.parent(old_child) != Some(parent) {
+            return Vec::new();
+        }
+        let inserted = self.insert_node_or_fragment_before(parent, new_child, Some(old_child));
+        self.remove_from_parent(old_child);
+        inserted
+    }
+
+    /// Returns true if `ancestor == descendant` or `descendant` is inside `ancestor`'s subtree.
+    pub fn contains(&self, ancestor: NodeId, mut descendant: NodeId) -> bool {
+        if ancestor == descendant {
+            return true;
+        }
+        let mut hops = 0usize;
+        let max_hops = self.nodes.len();
+        while let Some(p) = self.parent(descendant) {
+            if p == ancestor {
+                return true;
+            }
+            descendant = p;
+            hops += 1;
+            if hops > max_hops {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Clones `source` node (and recursively all descendants when `deep == true`).
+    pub fn clone_node(&mut self, source: NodeId, deep: bool) -> NodeId {
+        let Some(src) = self.get(source).cloned() else {
+            return self.create_document_fragment();
+        };
+        let cloned_id = match &src.kind {
+            NodeKind::Element(el) => {
+                let id_val = el.id().map(ToOwned::to_owned);
+                let new_id = self.alloc_node(DomNode::new(NodeKind::Element(el.clone()), 0));
+                if let Some(id_str) = id_val {
+                    if !id_str.is_empty() {
+                        self.id_index.entry(id_str).or_insert(new_id);
+                    }
+                }
+                if let Some(tpl_frag) = self.template_contents.get(&source.0).copied() {
+                    let cloned_frag = self.clone_node(tpl_frag, deep);
+                    self.template_contents.insert(new_id.0, cloned_frag);
+                }
+                new_id
+            }
+            NodeKind::Text(t) => self.alloc_node(DomNode::new(NodeKind::Text(t.clone()), 0)),
+            NodeKind::Comment(c) => self.alloc_node(DomNode::new(NodeKind::Comment(c.clone()), 0)),
+            NodeKind::DocumentFragment => {
+                self.alloc_node(DomNode::new(NodeKind::DocumentFragment, 0))
+            }
+            NodeKind::Document => self.alloc_node(DomNode::new(NodeKind::Document, 0)),
+            NodeKind::Doctype => self.alloc_node(DomNode::new(NodeKind::Doctype, 0)),
+        };
+
+        if deep {
+            let children: Vec<NodeId> = self.children(source).collect();
+            for c in children {
+                let cc = self.clone_node(c, true);
+                self.append_child(cloned_id, cc);
+            }
+        }
+        cloned_id
     }
 
     /// Creates a new detached text node.
@@ -1048,7 +1326,8 @@ impl ArenaDom {
         out
     }
 
-    /// Extracts all `<img>` elements with `src`, `alt`, and optional integer dimensions.
+    /// Extracts all `<img>` elements (including inside Shadow Roots) and `<video poster="...">`
+    /// thumbnails with `src`, `alt`, and optional integer dimensions.
     pub fn extract_images(&self) -> Vec<ExtractedImage> {
         let mut out = Vec::new();
         let mut stack = vec![self.document()];
@@ -1071,7 +1350,25 @@ impl ArenaDom {
                         width,
                         height,
                     });
+                } else if el.tag_name() == "video" {
+                    if let Some(poster) = el.get_attr("poster").map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        out.push(ExtractedImage {
+                            node_id: id,
+                            src: poster.to_owned(),
+                            alt: el.get_attr("title").unwrap_or("Video").to_owned(),
+                            width: el
+                                .get_attr("width")
+                                .and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok()),
+                            height: el
+                                .get_attr("height")
+                                .and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok()),
+                        });
+                    }
                 }
+            }
+            if let Some(sr) = self.shadow_root(id) {
+                stack.push(sr);
             }
             let mut child = n.last_child();
             while let Some(c) = child {

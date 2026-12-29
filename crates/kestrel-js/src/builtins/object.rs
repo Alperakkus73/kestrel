@@ -534,6 +534,8 @@ fn obj_proto_to_string(
             ) => "Function",
             Some(ObjectKind::Map { .. }) => "Map",
             Some(ObjectKind::Set { .. }) => "Set",
+            Some(ObjectKind::WeakMap { .. }) => "WeakMap",
+            Some(ObjectKind::WeakSet { .. }) => "WeakSet",
             Some(ObjectKind::RegExp { .. }) => "RegExp",
             Some(ObjectKind::Date { .. }) => "Date",
             Some(ObjectKind::Error { .. }) => "Error",

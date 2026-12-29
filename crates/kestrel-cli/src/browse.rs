@@ -112,7 +112,12 @@ pub async fn load_url_into_engine(
     let final_url = bundle.document.final_url.clone();
     let status_code = bundle.document.status;
     let mut blocked_urls = bundle.blocked_urls;
-    let html = String::from_utf8_lossy(&bundle.document.body).into_owned();
+    let raw_html = String::from_utf8_lossy(&bundle.document.body).into_owned();
+    let hydrated = kestrel_engine::hydrate_html_if_needed(&final_url, &raw_html);
+    let (html, skip_ext_scripts, skip_ext_css) = match hydrated {
+        Some(h) => (h.html, h.skip_external_scripts, h.skip_external_stylesheets),
+        None => (raw_html, false, false),
+    };
 
     // Parse Arena DOM once so we can also discover & shield-check external `<script src="...">`.
     let parse_start = Instant::now();
@@ -124,25 +129,27 @@ pub async fn load_url_into_engine(
     let mut external_scripts_loaded = 0usize;
 
     let script_start = Instant::now();
-    for script in dom.extract_scripts() {
-        if let ExtractedScript::External { src, .. } = script {
-            let resolved = kestrel_engine::resolve_url(&base_url, &src);
-            if resolved.starts_with("http://") || resolved.starts_with("https://") {
-                match net
-                    .fetch_resource(&resolved, Some(&final_url), ResourceType::Script)
-                    .await
-                {
-                    Ok(resp) => {
-                        external_scripts_loaded += 1;
-                        external_script_bodies
-                            .push(String::from_utf8_lossy(&resp.body).into_owned());
-                    }
-                    Err(KestrelError::BlockedByShield { url: b_url, rule }) => {
-                        blocked_urls.push((b_url, rule));
-                        external_script_bodies.push(String::new());
-                    }
-                    Err(_) => {
-                        external_script_bodies.push(String::new());
+    if !skip_ext_scripts {
+        for script in dom.extract_scripts() {
+            if let ExtractedScript::External { src, .. } = script {
+                let resolved = kestrel_engine::resolve_url(&base_url, &src);
+                if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                    match net
+                        .fetch_resource(&resolved, Some(&final_url), ResourceType::Script)
+                        .await
+                    {
+                        Ok(resp) => {
+                            external_scripts_loaded += 1;
+                            external_script_bodies
+                                .push(String::from_utf8_lossy(&resp.body).into_owned());
+                        }
+                        Err(KestrelError::BlockedByShield { url: b_url, rule }) => {
+                            blocked_urls.push((b_url, rule));
+                            external_script_bodies.push(String::new());
+                        }
+                        Err(_) => {
+                            external_script_bodies.push(String::new());
+                        }
                     }
                 }
             }
@@ -150,18 +157,19 @@ pub async fn load_url_into_engine(
     }
     let script_fetch_ms = script_start.elapsed().as_secs_f64() * 1000.0;
 
-    let css_owned: Vec<String> = bundle
-        .stylesheets
-        .iter()
-        .map(|s| String::from_utf8_lossy(&s.response.body).into_owned())
-        .collect();
+    let css_owned: Vec<String> = if skip_ext_css {
+        Vec::new()
+    } else {
+        bundle
+            .stylesheets
+            .iter()
+            .map(|s| String::from_utf8_lossy(&s.response.body).into_owned())
+            .collect()
+    };
     let css_refs: Vec<&str> = css_owned.iter().map(String::as_str).collect();
     let script_refs: Vec<&str> = external_script_bodies.iter().map(String::as_str).collect();
 
     let mut page = engine.load_dom(&final_url, dom, &css_refs, &script_refs, viewport);
-    page.metrics.fetch_ms = bundle.total_fetch_ms + script_fetch_ms;
-    page.metrics.parse_ms = parse_ms;
-    page.metrics.blocked_requests = blocked_urls.len() as u32;
 
     // Decode fetched images into an ImageStore keyed by resolved URL.
     let mut images = ImageStore::new();
@@ -174,25 +182,77 @@ pub async fn load_url_into_engine(
         }
     }
     let mut inline_decoded = 0usize;
+    let mut extra_img_urls: Vec<String> = Vec::new();
+    let mut extra_seen = std::collections::HashSet::new();
     for img_entry in page.dom().extract_images() {
-        if inline_decoded >= 8 {
-            break;
+        let trimmed = img_entry.src.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        if img_entry.src.starts_with("data:image/") || img_entry.src.starts_with("DATA:image/") {
-            if let Some(decoded) = ImageCache::decode_data_url(&img_entry.src, max_img_width) {
-                let key = kestrel_engine::resolve_url(&page.base_url, &img_entry.src);
-                images.insert(key, decoded);
-                images_loaded += 1;
-                inline_decoded += 1;
+        if trimmed.starts_with("data:image/") || trimmed.starts_with("DATA:image/") {
+            if inline_decoded < 8 {
+                if let Some(decoded) = ImageCache::decode_data_url(trimmed, max_img_width) {
+                    let key = kestrel_engine::resolve_url(&page.base_url, trimmed);
+                    images.insert(key, decoded);
+                    images_loaded += 1;
+                    inline_decoded += 1;
+                }
+            }
+            continue;
+        }
+        let resolved = kestrel_engine::resolve_url(&page.base_url, trimmed);
+        if (resolved.starts_with("https://") || resolved.starts_with("http://"))
+            && !images.contains_key(&resolved)
+            && extra_seen.insert(resolved.clone())
+        {
+            extra_img_urls.push(resolved);
+            if extra_img_urls.len() >= 16 {
+                break;
             }
         }
     }
+
+    let extra_img_start = Instant::now();
+    if !extra_img_urls.is_empty() {
+        let mut join_set = tokio::task::JoinSet::new();
+        for img_url in extra_img_urls {
+            let net_c = net.clone();
+            let page_u = final_url.clone();
+            join_set.spawn(async move {
+                let res = net_c
+                    .fetch_resource(&img_url, Some(&page_u), ResourceType::Image)
+                    .await;
+                (img_url, res)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((img_url, res)) = joined {
+                match res {
+                    Ok(resp) if !resp.body.is_empty() => {
+                        if let Ok(decoded) = ImageCache::decode_bytes(&resp.body, max_img_width) {
+                            images.insert(img_url, decoded);
+                            images_loaded += 1;
+                        }
+                    }
+                    Err(KestrelError::BlockedByShield { url: b_url, rule }) => {
+                        blocked_urls.push((b_url, rule));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let extra_img_ms = extra_img_start.elapsed().as_secs_f64() * 1000.0;
+
+    page.metrics.fetch_ms = bundle.total_fetch_ms + script_fetch_ms + extra_img_ms;
+    page.metrics.parse_ms = parse_ms;
+    page.metrics.blocked_requests = blocked_urls.len() as u32;
 
     Ok(LoadedPageContext {
         page,
         images,
         status_code,
-        stylesheets_loaded: bundle.stylesheets.len(),
+        stylesheets_loaded: if skip_ext_css { 0 } else { bundle.stylesheets.len() },
         images_loaded,
         external_scripts_loaded,
         blocked_urls,

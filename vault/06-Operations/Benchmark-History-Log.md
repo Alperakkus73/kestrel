@@ -66,6 +66,25 @@ updated: 2026-12-28
 
 ---
 
-## Sıradaki Hedef Satır (v3 — Test262 %75+ + Polimorfik IC + ARM64 Baseline JIT)
+## v0.6.0-lite-youtube-spa (WebComponents + Shadow DOM + WeakMap/WeakSet + Lazy SPA API'ler + YouTube Lite `0 WebView` — 2026-12-29)
+
+| Metrik | `kestrel-js` v0.3 + Lite YouTube/SPA | `boa_engine 0.20` | Değerlendirme |
+| :--- | ---: | ---: | :--- |
+| **Boşta Yeni VM Heap** | **107.0 KiB** (`109.533 B`) | ~1.000+ KiB | `WeakMap`/`WeakSet` (ephemeron GC) dahil **`< 160 KiB`**! |
+| **Soğuk VM Başlatma** | **168.3 µs** | 479.5 µs | **2.85× daha hızlı** |
+| **5K Nesne + 10K Sıcak Okuma** | **9.65 ms** (`3` Shape, **%99.975 IC**) | 18.99 ms | **1.97× daha hızlı** |
+| **Aktif JS DOM + Web/SPA Sayfa RAM** | **161.4 KiB** (`165.276 B`, **0 OS worker**) | 1.031.2 KiB (+1 worker) | **6.39× daha hafif!** Lazy self-replacing globaller + native Rust `Proxy` ile v0.4.0'dan bile **-2.9 KiB daha hafif!** |
+| **`hibernate_js()` Süresi** | **0.05 ms** (`-153.1 KiB` iade) | 0.45 ms (`-1.00 MiB`) | **9× daha hızlı uyutma**, DOM/DisplayList korunur |
+| **Canlı YouTube Watch (`0 WebView`)** | **697 ms toplam**, `7.87 MiB` motor+render | — | `Rust in 100 Seconds`, 13 görsel, `16:9` poster + `▶ OYNAT` + doğrudan `360p` MP4 |
+| **Android `arm64-v8a` `.so`** | **6.69 MiB** (`7.01 MB`, `0` Boa, `0` C++, `23/23` JNI, `0x4000`) | 9.2 MiB (v2 Boa ile) | Yalnızca `+0.16 MiB` ile tüm WebComponents + YouTube/SPA Hydrator (`< 7 MiB`!) |
+| **Android `x86_64` `.so`** | **7.68 MiB** (`8.05 MB`, `0` Boa, `0` C++, `23/23` JNI) | 10.7 MiB (v2 Boa ile) | **-3.02 MiB** vs v2 Boa |
+| **Android Dual-ABI APK** | **19.99 MiB** (`20.97 MB`, `v0.6.0-lite-youtube-spa`, `versionCode=7`) | 26.4 MiB (v2 Boa ile) | **-6.41 MiB** vs v2 Boa (`zipalign 16KB PASS`, `apksigner v2`) |
+| **Toplam Workspace Testi** | **178 / 178 PASS** (`0` clippy uyarısı) | 171 / 171 (v0.4.0) | +7 yeni test (`weak_collections`, `spa_and_media_tests`, site-fix regresyonu) |
+
+- Diğer v0.6.0 `--release` doğrulamaları: Boşta çekirdek `68.9 KiB`, Ön-Lite `VmRSS` `6.66 MiB` (**45.0×** vs 300 MiB), YT+Reddit Shield `48/48 (%100)` @ `629.4 ns`, Lite render `3.81 ms (263 FPS)` / trim `0 B`, 4-shard arama `4.377 belge/sn` (P50 `1.95 ms` / P99 `3.54 ms`, `508 QPS`).
+
+---
+
+## Sıradaki Hedef Satır (v0.7 — Test262 %75+ + Polimorfik IC + ARM64 Baseline JIT)
 - Polimorfik IC (4 girişli PIC) + ARM64 Baseline JIT ile sıcak döngü hedefi: **`< 2.0 ms`** (>7× vs Boa)
-- `WeakMap`/`WeakSet`/`BigInt`/generators/`Intl` + Test262 `%75+` + `WebStreams`/`ResizeObserver`/gerçek ağlı `FetchTransport` + Android `v0.4.0` APK.
+- `BigInt`/generators/`Intl` + Test262 `%75+` + DASH/HLS akış adaptörü.

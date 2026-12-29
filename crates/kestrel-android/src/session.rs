@@ -26,8 +26,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kestrel_engine::{
-    escape_html, render_error_page_html, resolve_url, ArenaDom, BrowserEngine, EngineConfig,
-    EnginePage, ExtractedScript, FetchHandler, FetchRequest, FetchResponse, JsConfig, TapOutcome,
+    escape_html, hydrate_html_if_needed, render_error_page_html, resolve_url, ArenaDom,
+    BrowserEngine, EngineConfig, EnginePage, ExtractedScript, FetchHandler, FetchRequest,
+    FetchResponse, JsConfig, TapOutcome,
 };
 use kestrel_net::{
     csp_set_allows_resource, strip_tracking_params, AdBlockEngine, BlockCategory, CookieStore,
@@ -888,11 +889,24 @@ impl LiteRuntime {
         let is_html = ct_lower.is_empty()
             || ct_lower.contains("text/html")
             || ct_lower.contains("application/xhtml");
-        let html_string = if is_html {
+        let raw_html = if is_html {
             String::from_utf8_lossy(&bundle.document.body).into_owned()
         } else {
             let body_txt = String::from_utf8_lossy(&bundle.document.body);
             wrap_plaintext_html(&final_url, &body_txt)
+        };
+
+        let hydrated = if is_html {
+            hydrate_html_if_needed(&final_url, &raw_html)
+        } else {
+            None
+        };
+        let (html_string, skip_ext_scripts, skip_ext_css) = match hydrated {
+            Some(h) => {
+                tracing::info!(hydrator = h.hydrator, url = %final_url, "Progressive SPA hydrator activated in Lite Rust");
+                (h.html, h.skip_external_scripts, h.skip_external_stylesheets)
+            }
+            None => (raw_html, false, false),
         };
 
         let parse_start = Instant::now();
@@ -900,14 +914,17 @@ impl LiteRuntime {
         let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
 
         let base_url = dom.effective_base_url(&final_url);
-        let external_script_urls: Vec<String> = dom
-            .extract_scripts()
-            .into_iter()
-            .filter_map(|s| match s {
-                ExtractedScript::External { src, .. } => Some(resolve_url(&base_url, &src)),
-                ExtractedScript::Inline(_) => None,
-            })
-            .collect();
+        let external_script_urls: Vec<String> = if skip_ext_scripts {
+            Vec::new()
+        } else {
+            dom.extract_scripts()
+                .into_iter()
+                .filter_map(|s| match s {
+                    ExtractedScript::External { src, .. } => Some(resolve_url(&base_url, &src)),
+                    ExtractedScript::Inline(_) => None,
+                })
+                .collect()
+        };
 
         let external_scripts: Vec<String> = if is_html && !external_script_urls.is_empty() {
             let net = self.net.clone();
@@ -930,10 +947,27 @@ impl LiteRuntime {
             Vec::new()
         };
 
+        let css_strings: Vec<String> = if skip_ext_css {
+            Vec::new()
+        } else {
+            bundle
+                .stylesheets
+                .iter()
+                .map(|s| String::from_utf8_lossy(&s.response.body).into_owned())
+                .collect()
+        };
+        let css_refs: Vec<&str> = css_strings.iter().map(String::as_str).collect();
+        let script_refs: Vec<&str> = external_scripts.iter().map(String::as_str).collect();
+
+        let mut page = self
+            .engine
+            .load_dom(&final_url, dom, &css_refs, &script_refs, viewport);
+
         let (eff_w, _) = self.renderer.effective_physical_size(viewport);
         let max_img_width = eff_w.clamp(360, 720);
         let mut decoded_images: Vec<(String, Option<String>, ImageData)> =
             Vec::with_capacity(bundle.images.len());
+        let mut decoded_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         for sub in &bundle.images {
             if sub.response.body.is_empty() {
                 continue;
@@ -941,10 +975,12 @@ impl LiteRuntime {
             match ImageCache::decode_bytes(&sub.response.body, Some(max_img_width)) {
                 Ok(img) => {
                     let alt_key = if sub.response.final_url != sub.url {
+                        decoded_keys.insert(sub.response.final_url.clone());
                         Some(sub.response.final_url.clone())
                     } else {
                         None
                     };
+                    decoded_keys.insert(sub.url.clone());
                     decoded_images.push((sub.url.clone(), alt_key, img));
                 }
                 Err(err) => {
@@ -952,31 +988,52 @@ impl LiteRuntime {
                 }
             }
         }
+
+        // Decode inline `data:image/*` URLs AND collect newly discovered HTTP(S) image/poster URLs
+        // (introduced by SPA hydration, Shadow DOM, or JS execution) for fast parallel fetching.
         let mut inline_decoded = 0usize;
-        for img_entry in dom.extract_images() {
-            if inline_decoded >= 8 {
-                break;
+        let mut extra_img_urls: Vec<String> = Vec::new();
+        let mut extra_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for img_entry in page.dom().extract_images() {
+            let trimmed = img_entry.src.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            if img_entry.src.starts_with("data:image/") || img_entry.src.starts_with("DATA:image/") {
-                if let Some(img) = ImageCache::decode_data_url(&img_entry.src, Some(max_img_width)) {
-                    let key = resolve_url(&base_url, &img_entry.src);
-                    decoded_images.push((key, None, img));
-                    inline_decoded += 1;
+            if trimmed.starts_with("data:image/") || trimmed.starts_with("DATA:image/") {
+                if inline_decoded < 8 {
+                    if let Some(img) = ImageCache::decode_data_url(trimmed, Some(max_img_width)) {
+                        let key = resolve_url(&page.base_url, trimmed);
+                        decoded_keys.insert(key.clone());
+                        decoded_images.push((key, None, img));
+                        inline_decoded += 1;
+                    }
+                }
+                continue;
+            }
+            let resolved = resolve_url(&page.base_url, trimmed);
+            if (resolved.starts_with("https://") || resolved.starts_with("http://"))
+                && !decoded_keys.contains(&resolved)
+                && extra_seen.insert(resolved.clone())
+            {
+                extra_img_urls.push(resolved);
+                if extra_img_urls.len() >= 16 {
+                    break;
                 }
             }
         }
 
-        let css_strings: Vec<String> = bundle
-            .stylesheets
-            .iter()
-            .map(|s| String::from_utf8_lossy(&s.response.body).into_owned())
-            .collect();
-        let css_refs: Vec<&str> = css_strings.iter().map(String::as_str).collect();
-        let script_refs: Vec<&str> = external_scripts.iter().map(String::as_str).collect();
+        if !extra_img_urls.is_empty() {
+            let net = self.net.clone();
+            let page_url_for_imgs = final_url.clone();
+            let img_started = Instant::now();
+            let (fetched_imgs, img_blocked) = self.run_async(async move {
+                fetch_extra_images(&net, &page_url_for_imgs, extra_img_urls, max_img_width).await
+            });
+            total_fetch_ms += img_started.elapsed().as_secs_f64() * 1000.0;
+            blocked_requests = blocked_requests.saturating_add(img_blocked);
+            decoded_images.extend(fetched_imgs);
+        }
 
-        let mut page = self
-            .engine
-            .load_dom(&final_url, dom, &css_refs, &script_refs, viewport);
         page.metrics.fetch_ms = total_fetch_ms;
         page.metrics.parse_ms = parse_ms;
         page.metrics.blocked_requests = blocked_requests;
@@ -1822,6 +1879,13 @@ impl HybridBrowserSession {
                     height: eff_h,
                     metrics: st.effective_metrics((idle_overhead_bytes + lite_bytes) as u64),
                     error: None,
+                    media_url: None,
+                    media_poster: None,
+                    media_title: None,
+                    input_name: None,
+                    input_value: None,
+                    input_placeholder: None,
+                    form_action: None,
                 }
             }
             TapOutcome::JsHandled { .. } => {
@@ -1845,6 +1909,79 @@ impl HybridBrowserSession {
                     height: eff_h,
                     metrics: st.effective_metrics((idle_overhead_bytes + lite_bytes) as u64),
                     error: None,
+                    media_url: None,
+                    media_poster: None,
+                    media_title: None,
+                    input_name: None,
+                    input_value: None,
+                    input_placeholder: None,
+                    form_action: None,
+                }
+            }
+            TapOutcome::PlayMedia {
+                src, poster, title, ..
+            } => {
+                let (eff_w, eff_h) = lite.renderer.effective_physical_size(vp);
+                let lite_bytes = lite.estimated_memory_bytes(adblock_bytes);
+                let st = lite.active_page.as_ref().expect("active_page exists");
+                TapEnvelope {
+                    tap: TapResult {
+                        hit_link: Some(src.clone()),
+                        navigated: false,
+                        navigation: None,
+                    },
+                    ok: true,
+                    action: "play_media".to_string(),
+                    title: st.title(),
+                    final_url: st.final_url.clone(),
+                    can_go_back: st.can_go_back(),
+                    can_go_forward: st.can_go_forward(),
+                    width: eff_w,
+                    height: eff_h,
+                    metrics: st.effective_metrics((idle_overhead_bytes + lite_bytes) as u64),
+                    error: None,
+                    media_url: Some(src),
+                    media_poster: if poster.is_empty() { None } else { Some(poster) },
+                    media_title: if title.is_empty() { None } else { Some(title) },
+                    input_name: None,
+                    input_value: None,
+                    input_placeholder: None,
+                    form_action: None,
+                }
+            }
+            TapOutcome::FocusInput {
+                name,
+                value,
+                placeholder,
+                form_action,
+                ..
+            } => {
+                let (eff_w, eff_h) = lite.renderer.effective_physical_size(vp);
+                let lite_bytes = lite.estimated_memory_bytes(adblock_bytes);
+                let st = lite.active_page.as_ref().expect("active_page exists");
+                TapEnvelope {
+                    tap: TapResult {
+                        hit_link: None,
+                        navigated: false,
+                        navigation: None,
+                    },
+                    ok: true,
+                    action: "focus_input".to_string(),
+                    title: st.title(),
+                    final_url: st.final_url.clone(),
+                    can_go_back: st.can_go_back(),
+                    can_go_forward: st.can_go_forward(),
+                    width: eff_w,
+                    height: eff_h,
+                    metrics: st.effective_metrics((idle_overhead_bytes + lite_bytes) as u64),
+                    error: None,
+                    media_url: None,
+                    media_poster: None,
+                    media_title: None,
+                    input_name: Some(name),
+                    input_value: Some(value),
+                    input_placeholder: Some(placeholder),
+                    form_action: Some(form_action),
                 }
             }
             TapOutcome::Navigate { href, .. } => {
@@ -1891,6 +2028,13 @@ impl HybridBrowserSession {
                     height: nav_env.height,
                     metrics: nav_env.navigation.metrics,
                     error: nav_env.navigation.error,
+                    media_url: None,
+                    media_poster: None,
+                    media_title: None,
+                    input_name: None,
+                    input_value: None,
+                    input_placeholder: None,
+                    form_action: None,
                 }
             }
         }
@@ -2311,6 +2455,53 @@ async fn fetch_external_scripts(
     }
 
     (ordered, blocked_count)
+}
+
+async fn fetch_extra_images(
+    net: &KestrelNetClient,
+    page_url: &str,
+    urls: Vec<String>,
+    max_img_width: u32,
+) -> (Vec<(String, Option<String>, ImageData)>, u32) {
+    let sem = Arc::new(Semaphore::new(4));
+    let mut join_set = JoinSet::new();
+    for url in urls.into_iter().take(16) {
+        let permit_sem = Arc::clone(&sem);
+        let net_c = net.clone();
+        let page_u = page_url.to_owned();
+        join_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok()?;
+            let res = net_c
+                .fetch_resource(&url, Some(&page_u), ResourceType::Image)
+                .await;
+            Some((url, res))
+        });
+    }
+
+    let mut out = Vec::new();
+    let mut blocked_count = 0u32;
+    while let Some(joined) = join_set.join_next().await {
+        let Ok(Some((url, outcome))) = joined else {
+            continue;
+        };
+        match outcome {
+            Ok(resp) if !resp.body.is_empty() => {
+                if let Ok(img) = ImageCache::decode_bytes(&resp.body, Some(max_img_width)) {
+                    let alt_key = if resp.final_url != url {
+                        Some(resp.final_url)
+                    } else {
+                        None
+                    };
+                    out.push((url, alt_key, img));
+                }
+            }
+            Err(KestrelError::BlockedByShield { .. }) => {
+                blocked_count = blocked_count.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    (out, blocked_count)
 }
 
 fn non_empty_title(raw: &str, fallback_url: &str) -> String {

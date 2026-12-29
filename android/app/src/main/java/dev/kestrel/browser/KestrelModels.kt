@@ -226,8 +226,20 @@ data class NavigationResult(
     val height: Int = 0,
     val metrics: PageMetrics = PageMetrics(),
     val error: String? = null,
+    val mediaUrl: String? = null,
+    val mediaPoster: String? = null,
+    val mediaTitle: String? = null,
+    val inputName: String? = null,
+    val inputValue: String? = null,
+    val inputPlaceholder: String? = null,
+    val formAction: String? = null,
 ) {
     companion object {
+        private fun optNullableString(obj: JSONObject, key: String): String? {
+            if (!obj.has(key) || obj.isNull(key)) return null
+            return obj.optString(key, "").takeIf { it.isNotBlank() }
+        }
+
         fun parse(json: String): NavigationResult {
             if (json.isBlank()) {
                 return NavigationResult(ok = false, navigated = false, error = "Empty engine response")
@@ -240,11 +252,7 @@ data class NavigationResult(
 
                 val resolvedUrl = target.optString("final_url")
                     .ifEmpty { target.optString("url", "") }
-                val hitLink = if (root.has("hit_link") && !root.isNull("hit_link")) {
-                    root.optString("hit_link").takeIf { it.isNotBlank() }
-                } else {
-                    null
-                }
+                val hitLink = optNullableString(root, "hit_link")
                 val didNavigate = if (root.has("navigated")) {
                     root.optBoolean("navigated", false)
                 } else {
@@ -287,6 +295,17 @@ data class NavigationResult(
                     height = target.optInt("height", root.optInt("height", 0)),
                     metrics = PageMetrics.fromJson(metricsObj),
                     error = errVal,
+                    mediaUrl = optNullableString(root, "media_url"),
+                    mediaPoster = optNullableString(root, "media_poster"),
+                    mediaTitle = optNullableString(root, "media_title"),
+                    inputName = optNullableString(root, "input_name"),
+                    inputValue = if (root.has("input_value") && !root.isNull("input_value")) {
+                        root.optString("input_value", "")
+                    } else {
+                        null
+                    },
+                    inputPlaceholder = optNullableString(root, "input_placeholder"),
+                    formAction = optNullableString(root, "form_action"),
                 )
             } catch (e: Exception) {
                 NavigationResult(

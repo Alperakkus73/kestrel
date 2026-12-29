@@ -5,12 +5,14 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
@@ -18,7 +20,12 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.ValueCallback
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.MediaController
+import android.widget.ProgressBar
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -27,6 +34,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import dev.kestrel.browser.databinding.ActivityMainBinding
 import dev.kestrel.browser.databinding.ItemAutocompleteBinding
 import java.util.Locale
@@ -297,15 +305,6 @@ class MainActivity :
         tab.isHibernated = false
         tab.blockedCount = 0
 
-        if (tab.liteMode && requiresFullWebEngine(url)) {
-            tab.liteMode = false
-            Toast.makeText(
-                this,
-                "Web+Shield (Tam Web + Rust Kalkan) — video/SPA uyumluluğu",
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
-
         syncTabMetaToRustAsync(tab)
 
         if (tab.liteMode) {
@@ -454,7 +453,7 @@ class MainActivity :
 
     private fun createAndOpenNewTab(initialUrl: String? = null) {
         hibernateOutgoingActiveTab()
-        val newLite = defaultLiteMode && initialUrl == null
+        val newLite = defaultLiteMode
         engineExecutor.execute {
             val rustTabId = engine.newTab(newLite)
             runOnUiThread {
@@ -463,7 +462,6 @@ class MainActivity :
                 if (!initialUrl.isNullOrBlank()) {
                     created.url = initialUrl
                     created.title = initialUrl
-                    created.liteMode = false
                     openResolvedUrlInActiveTab(initialUrl, "url")
                 } else {
                     showStartPageForActiveTab()
@@ -670,12 +668,197 @@ class MainActivity :
         hideKeyboardAndClearOmniboxFocus()
         engineExecutor.execute {
             val tapRes = engine.liteTap(x, y)
-            if (tapRes.navigated || tapRes.action != "none") {
-                runOnUiThread { setLoadingProgress(0, visible = true, indeterminate = true) }
-                renderLiteFrameAndSyncUi(tapRes)
-            } else {
-                renderLiteFrameAndSyncUi(updateOmnibox = false)
+            when (tapRes.action) {
+                "play_media" -> {
+                    val src = tapRes.mediaUrl ?: tapRes.hitLink
+                    val title = tapRes.mediaTitle ?: tapRes.title.ifBlank { "Video Oynatıcı" }
+                    runOnUiThread {
+                        if (!src.isNullOrBlank()) {
+                            showNativeLiteVideoPlayer(src, title)
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "Doğrudan video akışı bulunamadı",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                }
+                "focus_input" -> {
+                    val name = tapRes.inputName ?: "q"
+                    val initial = tapRes.inputValue ?: ""
+                    val placeholder = tapRes.inputPlaceholder ?: "Ara..."
+                    val actionUrl = tapRes.formAction ?: tab.url
+                    runOnUiThread {
+                        showLiteFormInputDialog(name, initial, placeholder, actionUrl)
+                    }
+                }
+                else -> {
+                    if (tapRes.navigated || tapRes.action != "none") {
+                        runOnUiThread { setLoadingProgress(0, visible = true, indeterminate = true) }
+                        renderLiteFrameAndSyncUi(tapRes)
+                    } else {
+                        renderLiteFrameAndSyncUi(updateOmnibox = false)
+                    }
+                }
             }
+        }
+    }
+
+    /**
+     * Native hardware video player (`VideoView` / Android `MediaPlayer`, **0 WebView**) for
+     * HTML5 `<video>` streams (including YouTube progressive MP4 & HLS) in Lite Rust mode.
+     */
+    private fun showNativeLiteVideoPlayer(mediaUrl: String, title: String) {
+        if (isDestroyedFlag || isFinishing) return
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            val hPx = (resources.displayMetrics.widthPixels * 9 / 16).coerceIn(480, 960)
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, hPx)
+        }
+        val videoView = VideoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            )
+        }
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            )
+        }
+        container.addView(videoView)
+        container.addView(spinner)
+
+        val controller = MediaController(this)
+        controller.setAnchorView(videoView)
+        videoView.setMediaController(controller)
+
+        val headers = mapOf(
+            "User-Agent" to LITE_MEDIA_USER_AGENT,
+            "Referer" to "https://m.youtube.com/",
+        )
+        videoView.setVideoURI(Uri.parse(mediaUrl), headers)
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(container)
+            .setPositiveButton("Kapat", null)
+            .setNeutralButton("Web+Shield") { _, _ ->
+                toggleActiveTabEngineMode(forceLite = false)
+            }
+            .create()
+
+        videoView.setOnPreparedListener { mp ->
+            spinner.visibility = View.GONE
+            mp.isLooping = false
+            videoView.start()
+        }
+        videoView.setOnErrorListener { _, what, extra ->
+            spinner.visibility = View.GONE
+            Toast.makeText(
+                this,
+                "Donanım oynatıcı hatası ($what/$extra) — Web+Shield ile deneyebilirsiniz",
+                Toast.LENGTH_LONG,
+            ).show()
+            true
+        }
+        dialog.setOnDismissListener {
+            try {
+                videoView.stopPlayback()
+            } catch (_: Exception) {
+            }
+        }
+        dialog.show()
+    }
+
+    /**
+     * Interactive native input dialog for `<form>` / `<input>` controls tapped on the Lite Rust
+     * canvas (e.g. YouTube Mobile search bar, Reddit search, Wikipedia search).
+     */
+    private fun showLiteFormInputDialog(
+        inputName: String,
+        initialValue: String,
+        placeholder: String,
+        formAction: String,
+    ) {
+        if (isDestroyedFlag || isFinishing) return
+        val padPx = (18 * resources.displayMetrics.density).roundToInt()
+        val wrapper = FrameLayout(this).apply {
+            setPadding(padPx, padPx / 2, padPx, 0)
+        }
+        val editText = EditText(this).apply {
+            hint = placeholder
+            setText(initialValue)
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setSelection(text.length)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        wrapper.addView(editText)
+
+        var dialogRef: androidx.appcompat.app.AlertDialog? = null
+        val submitAction = {
+            val entered = editText.text?.toString()?.trim().orEmpty()
+            if (entered.isNotEmpty()) {
+                val targetUrl = buildLiteFormGetUrl(formAction, inputName, entered)
+                dialogRef?.dismiss()
+                loadUrlInLiteMode(targetUrl)
+            }
+        }
+
+        editText.setOnEditorActionListener { _, actionId, event ->
+            val isEnter = actionId == EditorInfo.IME_ACTION_SEARCH ||
+                actionId == EditorInfo.IME_ACTION_GO ||
+                actionId == EditorInfo.IME_ACTION_DONE ||
+                (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            if (isEnter) {
+                submitAction()
+                true
+            } else {
+                false
+            }
+        }
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(placeholder)
+            .setView(wrapper)
+            .setPositiveButton("Ara / Gönder") { _, _ -> submitAction() }
+            .setNegativeButton("İptal", null)
+            .create()
+        dialogRef = dialog
+        dialog.setOnShowListener {
+            editText.requestFocus()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(editText, InputMethodManager.SHOW_IMPLICIT)
+        }
+        dialog.show()
+    }
+
+    private fun buildLiteFormGetUrl(formAction: String, inputName: String, value: String): String {
+        val paramName = inputName.ifBlank { "q" }
+        return try {
+            val parsed = Uri.parse(formAction)
+            val builder = parsed.buildUpon().clearQuery()
+            for (k in parsed.queryParameterNames) {
+                if (k != paramName) {
+                    for (v in parsed.getQueryParameters(k)) {
+                        builder.appendQueryParameter(k, v)
+                    }
+                }
+            }
+            builder.appendQueryParameter(paramName, value)
+            builder.build().toString()
+        } catch (_: Exception) {
+            val sep = if (formAction.contains("?")) "&" else "?"
+            "$formAction$sep$paramName=${Uri.encode(value)}"
         }
     }
 
@@ -1518,17 +1701,6 @@ class MainActivity :
         override fun getItemCount(): Int = items.size
     }
 
-    private fun requiresFullWebEngine(url: String): Boolean {
-        val host = try {
-            Uri.parse(url).host?.lowercase(Locale.US)?.trimEnd('.')
-        } catch (_: Exception) {
-            null
-        } ?: return false
-        return FULL_WEB_REQUIRED_SUFFIXES.any { suffix ->
-            host == suffix || host.endsWith(".$suffix")
-        }
-    }
-
     companion object {
         private const val PREFS_NAME = "kestrel_browser_prefs"
         private const val KEY_SEARCH_PROVIDER = "search_provider"
@@ -1541,35 +1713,7 @@ class MainActivity :
         // Matches ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW (10) without compileSdk 35 deprecation warning
         private const val TRIM_LEVEL_FOREGROUND_LOW = 10
 
-        // Heavy video/MSE/WebComponent/WAF-gated apps that auto-promote to Web+Shield
-        // (Full Web + <500 ns Native Rust AdBlock & Cosmetic Shield) unless manually forced to Lite.
-        private val FULL_WEB_REQUIRED_SUFFIXES = listOf(
-            "youtube.com",
-            "youtu.be",
-            "reddit.com",
-            "redd.it",
-            "x.com",
-            "twitter.com",
-            "instagram.com",
-            "tiktok.com",
-            "twitch.tv",
-            "netflix.com",
-            "spotify.com",
-            "discord.com",
-            "facebook.com",
-            "messenger.com",
-            "whatsapp.com",
-            "mail.google.com",
-            "docs.google.com",
-            "drive.google.com",
-            "maps.google.com",
-            "chatgpt.com",
-            "claude.ai",
-            "linkedin.com",
-            "amazon.com",
-            "amazon.com.tr",
-            "trendyol.com",
-            "hepsiburada.com",
-        )
+        private const val LITE_MEDIA_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
 }

@@ -208,6 +208,20 @@ pub struct TapEnvelope {
     pub metrics: PageMetrics,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_poster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_action: Option<String>,
 }
 
 impl TapEnvelope {
@@ -228,6 +242,13 @@ impl TapEnvelope {
             height: 0,
             metrics: PageMetrics::default(),
             error: None,
+            media_url: None,
+            media_poster: None,
+            media_title: None,
+            input_name: None,
+            input_value: None,
+            input_placeholder: None,
+            form_action: None,
         }
     }
 }

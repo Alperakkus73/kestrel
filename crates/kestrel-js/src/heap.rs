@@ -280,6 +280,12 @@ pub enum ObjectKind {
     Set {
         entries: Vec<JsValue>,
     },
+    WeakMap {
+        entries: Vec<(ObjId, JsValue)>,
+    },
+    WeakSet {
+        entries: Vec<ObjId>,
+    },
     RegExp {
         pattern: String,
         flags: String,
@@ -537,6 +543,8 @@ impl JsObject {
             ObjectKind::BoundFunction { bound_args, .. } => bound_args.capacity() * 8,
             ObjectKind::Map { entries } => entries.capacity() * 16,
             ObjectKind::Set { entries } => entries.capacity() * 8,
+            ObjectKind::WeakMap { entries } => entries.capacity() * 16,
+            ObjectKind::WeakSet { entries } => entries.capacity() * 4,
             ObjectKind::RegExp { pattern, flags, .. } => pattern.capacity() + flags.capacity(),
             ObjectKind::Error { name, message } => name.capacity() + message.capacity(),
             _ => 0,
@@ -1023,17 +1031,52 @@ impl Heap {
                     _ => {}
                 }
             }
+
+            // Ephemeron fixpoint pass for live WeakMaps: if a live WeakMap has an entry
+            // whose key object is marked reachable, its associated value becomes reachable too.
+            if gray_objs.is_empty() && gray_upvs.is_empty() {
+                for (i, slot) in self.objects.iter().enumerate() {
+                    if !obj_marked[i] {
+                        continue;
+                    }
+                    if let Some(obj) = slot {
+                        if let ObjectKind::WeakMap { entries } = &obj.kind {
+                            for &(k, v) in entries {
+                                let kidx = k.0 as usize;
+                                if kidx < obj_marked.len() && obj_marked[kidx] {
+                                    mark_val(v, &mut obj_marked, &mut str_marked, &mut gray_objs);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // Sweep unreachable slots and recalculate live estimated bytes accurately.
+        // Sweep unreachable slots and prune dead WeakMap/WeakSet keys before recalculating bytes.
         let mut new_bytes = 0usize;
         let mut live_obj = 0usize;
         for (i, slot) in self.objects.iter_mut().enumerate() {
-            if let Some(ref obj) = slot {
+            if let Some(ref mut obj) = slot {
                 if !obj_marked[i] {
                     *slot = None;
                     self.obj_free.push(i as u32);
                 } else {
+                    match &mut obj.kind {
+                        ObjectKind::WeakMap { entries } => {
+                            entries.retain(|(k, _)| {
+                                let kidx = k.0 as usize;
+                                kidx < obj_marked.len() && obj_marked[kidx]
+                            });
+                        }
+                        ObjectKind::WeakSet { entries } => {
+                            entries.retain(|k| {
+                                let kidx = k.0 as usize;
+                                kidx < obj_marked.len() && obj_marked[kidx]
+                            });
+                        }
+                        _ => {}
+                    }
                     live_obj += 1;
                     new_bytes += obj.estimated_bytes();
                 }

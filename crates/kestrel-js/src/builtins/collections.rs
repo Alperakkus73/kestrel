@@ -125,6 +125,61 @@ fn install_map_set(engine: &mut JsEngine) -> Result<(), JsError> {
         PropFlags::DATA_NON_ENUM,
     );
     engine.set_global("Set", JsValue::from_obj_id(set_ctor));
+
+    // WeakMap
+    let wmp = engine.weak_map_proto;
+    engine.define_method(wmp, "get", 1, weak_map_get)?;
+    engine.define_method(wmp, "set", 2, weak_map_set)?;
+    engine.define_method(wmp, "has", 1, weak_map_has)?;
+    engine.define_method(wmp, "delete", 1, weak_map_delete)?;
+    let wm_tag = engine.alloc_string_val("WeakMap".to_owned())?;
+    engine.define_own_data(
+        wmp,
+        tag_k,
+        wm_tag,
+        PropFlags::from_bits(PropFlags::CONFIGURABLE),
+    );
+    let wm_ctor = engine.register_static_ctor("WeakMap", 0, 0, weak_map_ctor)?;
+    engine.define_own_data(
+        wm_ctor,
+        proto_k,
+        JsValue::from_obj_id(wmp),
+        PropFlags::DATA_READONLY,
+    );
+    engine.define_own_data(
+        wmp,
+        ctor_k,
+        JsValue::from_obj_id(wm_ctor),
+        PropFlags::DATA_NON_ENUM,
+    );
+    engine.set_global("WeakMap", JsValue::from_obj_id(wm_ctor));
+
+    // WeakSet
+    let wsp = engine.weak_set_proto;
+    engine.define_method(wsp, "add", 1, weak_set_add)?;
+    engine.define_method(wsp, "has", 1, weak_set_has)?;
+    engine.define_method(wsp, "delete", 1, weak_set_delete)?;
+    let ws_tag = engine.alloc_string_val("WeakSet".to_owned())?;
+    engine.define_own_data(
+        wsp,
+        tag_k,
+        ws_tag,
+        PropFlags::from_bits(PropFlags::CONFIGURABLE),
+    );
+    let ws_ctor = engine.register_static_ctor("WeakSet", 0, 0, weak_set_ctor)?;
+    engine.define_own_data(
+        ws_ctor,
+        proto_k,
+        JsValue::from_obj_id(wsp),
+        PropFlags::DATA_READONLY,
+    );
+    engine.define_own_data(
+        wsp,
+        ctor_k,
+        JsValue::from_obj_id(ws_ctor),
+        PropFlags::DATA_NON_ENUM,
+    );
+    engine.set_global("WeakSet", JsValue::from_obj_id(ws_ctor));
     Ok(())
 }
 
@@ -552,6 +607,257 @@ fn set_entries(
         pairs.push(engine.alloc_array(vec![v, v])?);
     }
     engine.make_builtin_iterator(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// WeakMap & WeakSet (ES2024 object-keyed weak collections with ephemeron GC)
+// ---------------------------------------------------------------------------
+
+fn weak_map_ctor(
+    engine: &mut JsEngine,
+    _this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = engine.alloc_object(JsObject::new(
+        Some(engine.weak_map_proto),
+        ObjectKind::WeakMap {
+            entries: Vec::new(),
+        },
+    ))?;
+    let obj_val = JsValue::from_obj_id(oid);
+    if let Some(&init) = args.first() {
+        if !init.is_undefined() && !init.is_null() {
+            let items = engine.collect_iterable(init)?;
+            for item in items {
+                if item.as_obj_id().is_none() {
+                    return Err(JsError::TypeError(
+                        "Iterator value is not an entry object".into(),
+                    ));
+                }
+                let k0 = engine.interner.intern("0");
+                let k1 = engine.interner.intern("1");
+                let key = engine.get_property(item, k0)?;
+                let val = engine.get_property(item, k1)?;
+                weak_map_set(engine, obj_val, &[key, val], 0)?;
+            }
+        }
+    }
+    Ok(obj_val)
+}
+
+fn weak_map_set(
+    engine: &mut JsEngine,
+    this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = this
+        .as_obj_id()
+        .ok_or_else(|| JsError::TypeError("WeakMap.prototype.set called on non-WeakMap".into()))?;
+    let key = args
+        .first()
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED)
+        .as_obj_id()
+        .ok_or_else(|| JsError::TypeError("Invalid value used as weak map key".into()))?;
+    let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(obj) = engine.heap.get_obj_mut(oid) else {
+        return Err(JsError::TypeError("Invalid WeakMap receiver".into()));
+    };
+    let ObjectKind::WeakMap { ref mut entries } = obj.kind else {
+        return Err(JsError::TypeError(
+            "WeakMap.prototype.set called on non-WeakMap".into(),
+        ));
+    };
+    if let Some((_, existing_val)) = entries.iter_mut().find(|(k, _)| *k == key) {
+        *existing_val = val;
+    } else {
+        entries.push((key, val));
+    }
+    Ok(this)
+}
+
+fn weak_map_get(
+    engine: &mut JsEngine,
+    this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = this
+        .as_obj_id()
+        .ok_or_else(|| JsError::TypeError("WeakMap.prototype.get called on non-WeakMap".into()))?;
+    let Some(obj) = engine.heap.get_obj(oid) else {
+        return Err(JsError::TypeError("Invalid WeakMap receiver".into()));
+    };
+    let ObjectKind::WeakMap { ref entries } = obj.kind else {
+        return Err(JsError::TypeError(
+            "WeakMap.prototype.get called on non-WeakMap".into(),
+        ));
+    };
+    let Some(key) = args.first().copied().unwrap_or(JsValue::UNDEFINED).as_obj_id() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    Ok(entries
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| *v)
+        .unwrap_or(JsValue::UNDEFINED))
+}
+
+fn weak_map_has(
+    engine: &mut JsEngine,
+    this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = this
+        .as_obj_id()
+        .ok_or_else(|| JsError::TypeError("WeakMap.prototype.has called on non-WeakMap".into()))?;
+    let Some(obj) = engine.heap.get_obj(oid) else {
+        return Err(JsError::TypeError("Invalid WeakMap receiver".into()));
+    };
+    let ObjectKind::WeakMap { ref entries } = obj.kind else {
+        return Err(JsError::TypeError(
+            "WeakMap.prototype.has called on non-WeakMap".into(),
+        ));
+    };
+    let Some(key) = args.first().copied().unwrap_or(JsValue::UNDEFINED).as_obj_id() else {
+        return Ok(JsValue::FALSE);
+    };
+    Ok(JsValue::from_bool(entries.iter().any(|(k, _)| *k == key)))
+}
+
+fn weak_map_delete(
+    engine: &mut JsEngine,
+    this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = this.as_obj_id().ok_or_else(|| {
+        JsError::TypeError("WeakMap.prototype.delete called on non-WeakMap".into())
+    })?;
+    let Some(obj) = engine.heap.get_obj_mut(oid) else {
+        return Err(JsError::TypeError("Invalid WeakMap receiver".into()));
+    };
+    let ObjectKind::WeakMap { ref mut entries } = obj.kind else {
+        return Err(JsError::TypeError(
+            "WeakMap.prototype.delete called on non-WeakMap".into(),
+        ));
+    };
+    let Some(key) = args.first().copied().unwrap_or(JsValue::UNDEFINED).as_obj_id() else {
+        return Ok(JsValue::FALSE);
+    };
+    if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+        entries.remove(pos);
+        Ok(JsValue::TRUE)
+    } else {
+        Ok(JsValue::FALSE)
+    }
+}
+
+fn weak_set_ctor(
+    engine: &mut JsEngine,
+    _this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = engine.alloc_object(JsObject::new(
+        Some(engine.weak_set_proto),
+        ObjectKind::WeakSet {
+            entries: Vec::new(),
+        },
+    ))?;
+    let obj_val = JsValue::from_obj_id(oid);
+    if let Some(&init) = args.first() {
+        if !init.is_undefined() && !init.is_null() {
+            let items = engine.collect_iterable(init)?;
+            for item in items {
+                weak_set_add(engine, obj_val, &[item], 0)?;
+            }
+        }
+    }
+    Ok(obj_val)
+}
+
+fn weak_set_add(
+    engine: &mut JsEngine,
+    this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = this
+        .as_obj_id()
+        .ok_or_else(|| JsError::TypeError("WeakSet.prototype.add called on non-WeakSet".into()))?;
+    let val = args
+        .first()
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED)
+        .as_obj_id()
+        .ok_or_else(|| JsError::TypeError("Invalid value used in weak set".into()))?;
+    let Some(obj) = engine.heap.get_obj_mut(oid) else {
+        return Err(JsError::TypeError("Invalid WeakSet receiver".into()));
+    };
+    let ObjectKind::WeakSet { ref mut entries } = obj.kind else {
+        return Err(JsError::TypeError(
+            "WeakSet.prototype.add called on non-WeakSet".into(),
+        ));
+    };
+    if !entries.contains(&val) {
+        entries.push(val);
+    }
+    Ok(this)
+}
+
+fn weak_set_has(
+    engine: &mut JsEngine,
+    this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = this
+        .as_obj_id()
+        .ok_or_else(|| JsError::TypeError("WeakSet.prototype.has called on non-WeakSet".into()))?;
+    let Some(obj) = engine.heap.get_obj(oid) else {
+        return Err(JsError::TypeError("Invalid WeakSet receiver".into()));
+    };
+    let ObjectKind::WeakSet { ref entries } = obj.kind else {
+        return Err(JsError::TypeError(
+            "WeakSet.prototype.has called on non-WeakSet".into(),
+        ));
+    };
+    let Some(val) = args.first().copied().unwrap_or(JsValue::UNDEFINED).as_obj_id() else {
+        return Ok(JsValue::FALSE);
+    };
+    Ok(JsValue::from_bool(entries.contains(&val)))
+}
+
+fn weak_set_delete(
+    engine: &mut JsEngine,
+    this: JsValue,
+    args: &[JsValue],
+    _tag: u64,
+) -> Result<JsValue, JsError> {
+    let oid = this.as_obj_id().ok_or_else(|| {
+        JsError::TypeError("WeakSet.prototype.delete called on non-WeakSet".into())
+    })?;
+    let Some(obj) = engine.heap.get_obj_mut(oid) else {
+        return Err(JsError::TypeError("Invalid WeakSet receiver".into()));
+    };
+    let ObjectKind::WeakSet { ref mut entries } = obj.kind else {
+        return Err(JsError::TypeError(
+            "WeakSet.prototype.delete called on non-WeakSet".into(),
+        ));
+    };
+    let Some(val) = args.first().copied().unwrap_or(JsValue::UNDEFINED).as_obj_id() else {
+        return Ok(JsValue::FALSE);
+    };
+    if let Some(pos) = entries.iter().position(|&v| v == val) {
+        entries.remove(pos);
+        Ok(JsValue::TRUE)
+    } else {
+        Ok(JsValue::FALSE)
+    }
 }
 
 // ---------------------------------------------------------------------------

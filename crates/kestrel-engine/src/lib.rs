@@ -12,6 +12,7 @@ pub mod js;
 pub mod kestrel_js_bridge;
 pub mod layout;
 pub mod paint;
+pub mod spa_hydrator;
 pub mod templates;
 mod web_apis;
 
@@ -38,7 +39,8 @@ pub use kestrel_types::{
 pub use layout::{
     wrap_text_lines, DefaultTextMeasurer, LayoutBox, LayoutEngine, LayoutResult, TextMeasurer,
 };
-pub use paint::{build_display_list, InteractiveHitbox, PaintOutput};
+pub use paint::{build_display_list, InputTarget, InteractiveHitbox, MediaTarget, PaintOutput};
+pub use spa_hydrator::{hydrate_html_if_needed, HydratedDocument};
 pub use templates::{
     escape_html, render_error_page_html, render_serp_html, render_start_page_html,
     sanitize_serp_snippet,
@@ -80,6 +82,22 @@ pub enum TapOutcome {
     JsHandled {
         node_id: NodeId,
         relayout: bool,
+    },
+    /// An HTML5 `<video>` or `<audio>` element with a playable stream was tapped.
+    PlayMedia {
+        node_id: NodeId,
+        src: String,
+        poster: String,
+        title: String,
+    },
+    /// An interactive `<input>` or `<textarea>` form control was tapped.
+    FocusInput {
+        node_id: NodeId,
+        name: String,
+        value: String,
+        placeholder: String,
+        form_action: String,
+        form_method: String,
     },
 }
 
@@ -581,6 +599,30 @@ impl EnginePage {
             }
         }
 
+        if let Some(media) = hit.media {
+            if !default_prevented {
+                return TapOutcome::PlayMedia {
+                    node_id: hit.node_id,
+                    src: media.src,
+                    poster: media.poster,
+                    title: media.title,
+                };
+            }
+        }
+
+        if let Some(input) = hit.input {
+            if !default_prevented {
+                return TapOutcome::FocusInput {
+                    node_id: hit.node_id,
+                    name: input.name,
+                    value: input.value,
+                    placeholder: input.placeholder,
+                    form_action: input.form_action,
+                    form_method: input.form_method,
+                };
+            }
+        }
+
         if let Some(href) = hit.href {
             if !default_prevented {
                 return TapOutcome::Navigate {
@@ -598,6 +640,39 @@ impl EnginePage {
             }
         } else {
             TapOutcome::None
+        }
+    }
+
+    /// Builds a GET submission URL for an interactive form input (`action?name=encoded_value`).
+    pub fn build_form_submit_url(form_action: &str, input_name: &str, value: &str) -> String {
+        let name = if input_name.trim().is_empty() {
+            "q"
+        } else {
+            input_name.trim()
+        };
+        if let Ok(mut parsed) = url::Url::parse(form_action) {
+            let existing: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| k.as_ref() != name)
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            {
+                let mut pairs = parsed.query_pairs_mut();
+                pairs.clear();
+                for (k, v) in existing {
+                    pairs.append_pair(&k, &v);
+                }
+                pairs.append_pair(name, value);
+            }
+            return parsed.to_string();
+        }
+        let encoded: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(name, value)
+            .finish();
+        if form_action.contains('?') {
+            format!("{form_action}&{encoded}")
+        } else {
+            format!("{form_action}?{encoded}")
         }
     }
 
